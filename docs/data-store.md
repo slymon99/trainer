@@ -91,12 +91,13 @@ intervals.icu ids and Strava ids join without casting.
 | `hevy_sets` | one row per set | weight, reps, RPE — where lifting progression is judged |
 | `hevy_exercise_templates` | one row per exercise | Hevy's catalogue, for resolving names to ids |
 
-Three views do the joins for you:
+Four views do the joins for you:
 
 | View | What it is |
 |---|---|
-| `activities` | `iv_activities` + `strava_activities`, one row per ride — `id` is the Strava id, `iv_id` intervals.icu's |
-| `planned_vs_actual` | `iv_events` left-joined to `activities` on intervals.icu's own `paired_activity_id` |
+| `activities` | `iv_activities` + `strava_activities`, one row per ride — `id` is the Strava id, `iv_id` intervals.icu's, `training_load` intervals.icu's load |
+| `daily_load` | intervals.icu's load per day from wellness, with CTL, ATL, form and the day's activity count |
+| `planned_vs_actual` | `iv_events` left-joined to `activities` on intervals.icu's own `paired_activity_id`; `planned_load` next to `actual_load` |
 | `lift_sets` | `hevy_sets` + session title + muscle group, with an Epley 1RM estimate |
 
 `pixi run sql --schema <table>` lists columns; `trainer/tables.py` is the
@@ -109,6 +110,12 @@ definitive schema, including which API field each column came from.
   fields are mostly NULL there. The measurements come from `strava_activities`;
   the id is the same number in both systems. See
   [reading-data.md](reading-data.md).
+- **Load for Strava-sourced activities comes from wellness.** intervals.icu
+  computes it but serves only the daily total (`iv_wellness.atl_load`). So
+  `activities.training_load` is filled only when the activity was alone that day
+  (`training_load_source = 'day'`), and is NULL on multi-activity days. Sum
+  `daily_load.training_load` for a week, not `activities.training_load`. Until
+  the next `activities` sync, a day can show load with no activity row.
 - **Garmin, upload and manual activities have two ids.** intervals.icu gives
   them its own `i…` id and names the Strava copy in `strava_id`; the views join
   on that, so each ride is one row. The calendar pairs on the `i…` id, which is
