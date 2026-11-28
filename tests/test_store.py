@@ -162,3 +162,23 @@ def test_garmin_activity_joins_its_strava_twin_once(store):
     assert rows == [("77", "i9", 200.0, 60)]
     paired = store.sql("SELECT activity_id FROM planned_vs_actual").fetchall()
     assert paired == [("77",)]
+
+
+def test_joins_across_tables_run(store):
+    """DuckDB pushes join bloom filters into every scan; the schema placeholders must accept them."""
+    store.write(
+        "strava_activities",
+        [{"id": i, "start_date_local": "2026-08-11T06:00:00", "type": "Ride" if i % 2 else "Run"}
+         for i in range(200)],
+    )
+    store.write(
+        "strava_laps",
+        [{"id": i, "activity": {"id": i % 200}, "start_date_local": "2026-08-11T06:10:00",
+          "moving_time": 300, "average_watts": 320} for i in range(20_000)],
+    )
+
+    rows = store.sql(
+        "SELECT count(*) FROM strava_laps l "
+        "JOIN activities a ON l.activity_id = a.id WHERE a.type = 'Ride'"
+    ).fetchall()
+    assert rows == [(10_000,)]
