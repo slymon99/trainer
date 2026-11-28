@@ -157,8 +157,12 @@ class Store:
         """
         con = self._con
         empty = f"{table.name}__schema"
-        self._empties[empty] = table.schema.empty_table()
-        con.register(empty, self._empties[empty])
+        # A native temp table, not a registered Arrow one: DuckDB pushes join
+        # bloom filters into every scan, and its PyArrow scan rejects them.
+        staging = f"{empty}__arrow"
+        con.register(staging, table.schema.empty_table())
+        con.execute(f"CREATE OR REPLACE TEMP TABLE {empty} AS SELECT * FROM {staging}")
+        con.unregister(staging)
 
         columns = ", ".join(f.name for f in table.schema)
         if self._files(table):
