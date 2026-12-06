@@ -50,6 +50,7 @@ Fields that matter for judging a block:
 | Field | Where | Meaning |
 |---|---|---|
 | `ctl`, `atl` | wellness | chronic (fitness) and acute (fatigue) load |
+| `atlLoad`, `ctlLoad` | wellness | the day's summed activity load — what ATL and CTL are built from |
 | `restingHR`, `hrv` | wellness | readiness signals |
 | `icu_training_load` | event | TSS **prescribed** for a planned session |
 | `moving_time` | event | prescribed duration |
@@ -57,7 +58,8 @@ Fields that matter for judging a block:
 
 Per-activity fields (`icu_training_load`, `icu_weighted_avg_watts`, `icu_eftp`,
 `icu_intervals`) are documented by intervals.icu but come back **empty for
-Strava-sourced rides**. Get the equivalents from Strava — see below.
+Strava-sourced rides**. Get the measurements from Strava and the load from
+wellness — see below.
 
 **Planned vs. actual is the whole game.** `events()` gives the prescription and
 `activities()` gives what happened; comparing them is how you tell whether a block
@@ -94,16 +96,27 @@ store.sql("""
 """, activity_id).show()
 ```
 
-**Per-activity TSS** is not in the stub either. Two ways to recover it:
+**Per-activity TSS** is not in the stub either, and no intervals.icu endpoint
+serves it for Strava-sourced activities: the activity list (with or without
+`fields=`), `activity/{id}` and `activities.csv` all return stubs or skip the
+row. `athlete-summary` has load per week and sport, not per activity, and it
+mixes in followed athletes. What *is* served is the day total: wellness
+`atlLoad` is the sum of that day's activity loads, and CTL/ATL follow from it
+exactly (`CTL_t = CTL_t-1 + (ctlLoad - CTL_t-1)·K`, `K = 1 - exp(-1/42)`; 1/7
+for ATL). `ctlLoad` leaves out types intervals.icu counts toward fatigue only,
+such as gym and sauna sessions.
 
-| Method | How | Use when |
-|---|---|---|
-| Compute from NP | `(NP/FTP)**2 * hours * 100` | You want it per activity. Uses *your* working FTP, not intervals.icu's. |
-| Back-solve from CTL | `TSS = (CTL_t - CTL_t-1)/K + CTL_t-1`, `K = 1-exp(-1/42)` | You want the number intervals.icu actually modelled with |
+The store exposes it two ways:
 
-They will not agree exactly — intervals.icu computes NP with its own smoothing and
-uses the FTP configured in **sport settings**, which is not necessarily the working
-FTP in the plan. Check `athlete()["sportSettings"]` before trusting either.
+- `daily_load` — the day's load, CTL, ATL and form. Use this for weekly totals.
+- `activities.training_load` — the activity's own load where intervals.icu
+  serves it (`training_load_source = 'activity'`), or the day's load when that
+  activity was the only one that day (`'day'`). On days with several activities
+  it's NULL: the split isn't served and isn't recoverable.
+
+Computing TSS from NP yourself (`(NP/FTP)**2 * hours * 100`) gives a per-activity
+number, but not intervals.icu's: it uses its own NP smoothing, the FTP in
+**sport settings**, and HR or pace load for activities without power.
 
 ## Strava
 

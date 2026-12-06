@@ -22,13 +22,13 @@ commands print the active profile; `pixi run activate <name>` switches.
 
 [docs/data-store.md](../../../docs/data-store.md) has the tables and views;
 [docs/reading-data.md](../../../docs/reading-data.md) has what each field means
-and the TSS-recovery formulas.
+and where load comes from for Strava-sourced activities.
 
 ## What to pull
 
 Default to the last 14 days unless the user gives a different window:
 
-1. `iv_wellness` — CTL/ATL trend, resting HR, HRV
+1. `iv_wellness` — CTL/ATL trend, resting HR, HRV; `daily_load` for weekly load totals
 2. `planned_vs_actual` — prescription against execution, already joined
 3. `strava_laps` — per-rep actuals for the key sessions
 4. `iv_athlete` — the FTP/LTHR intervals.icu was modelling with **at the time**

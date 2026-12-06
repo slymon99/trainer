@@ -42,6 +42,13 @@ VIEWS = {
         -- id in intervals.icu, which names its Strava twin in strava_id.
         -- `id` is the Strava id wherever there is one (what strava_laps uses);
         -- `iv_id` is intervals.icu's (what the calendar pairs on).
+        --
+        -- `icu_training_load` is the per-activity figure intervals.icu serves,
+        -- which it withholds for Strava-sourced rows. `training_load` fills
+        -- that gap from wellness: `atl_load` is the day's summed load, so on a
+        -- day with exactly one activity it *is* that activity's load. Days with
+        -- several activities stay NULL here — read them from `daily_load`.
+        WITH per_day AS (SELECT date, count(*) AS n FROM iv_activities GROUP BY date)
         SELECT
             COALESCE(s.id, i.id)                        AS id,
             i.id                                        AS iv_id,
@@ -62,12 +69,39 @@ VIEWS = {
             s.kilojoules,
             s.trainer,
             i.icu_training_load,
+            CASE WHEN i.icu_training_load IS NOT NULL THEN i.icu_training_load
+                 WHEN d.n = 1 THEN CAST(round(w.atl_load) AS BIGINT)
+            END                                         AS training_load,
+            CASE WHEN i.icu_training_load IS NOT NULL THEN 'activity'
+                 WHEN d.n = 1 AND w.atl_load IS NOT NULL THEN 'day'
+            END                                         AS training_load_source,
             i.icu_intensity,
             i.icu_eftp,
             s.has_detail,
             s.lap_count
         FROM iv_activities i
         FULL OUTER JOIN strava_activities s ON s.id = COALESCE(i.strava_id, i.id)
+        LEFT JOIN per_day d ON d.date = i.date
+        LEFT JOIN iv_wellness w ON w.date = i.date
+    """,
+    "daily_load": """
+        -- intervals.icu's load per day, straight from wellness. This is the
+        -- figure CTL and ATL are built from (exactly, with K = 1 - exp(-1/42)
+        -- and 1 - exp(-1/7)), and it's available for Strava-sourced activities
+        -- where the per-activity figure is not. `fitness_load` is the part that
+        -- counts toward CTL: types set to count for fatigue only (gym, sauna)
+        -- add to `training_load` but not to it.
+        SELECT
+            w.date,
+            CAST(round(w.atl_load) AS BIGINT)   AS training_load,
+            CAST(round(w.ctl_load) AS BIGINT)   AS fitness_load,
+            w.ctl,
+            w.atl,
+            w.ctl - w.atl                       AS form,
+            COALESCE(d.n, 0)                    AS activity_count
+        FROM iv_wellness w
+        LEFT JOIN (SELECT date, count(*) AS n FROM iv_activities GROUP BY date) d
+            ON d.date = w.date
     """,
     "lift_sets": """
         -- Every logged set with its exercise metadata and an estimated 1RM.
@@ -108,6 +142,7 @@ VIEWS = {
             a.moving_time           AS actual_secs,
             a.np                    AS actual_np,
             a.average_heartrate     AS actual_avg_hr,
+            a.training_load         AS actual_load,
             a.lap_count
         FROM iv_events e
         LEFT JOIN activities a ON a.iv_id = e.paired_activity_id
