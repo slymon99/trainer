@@ -182,3 +182,50 @@ def test_joins_across_tables_run(store):
         "JOIN activities a ON l.activity_id = a.id WHERE a.type = 'Ride'"
     ).fetchall()
     assert rows == [(10_000,)]
+
+
+def _stub(activity_id: str, when: str) -> dict:
+    """A Strava-sourced activity as intervals.icu lists it — no load, no detail."""
+    return {"id": activity_id, "start_date_local": when, "source": "STRAVA"}
+
+
+def test_strava_activity_takes_its_load_from_wellness_when_alone_that_day(store):
+    """The day's wellness load is the activity's own load when nothing else happened."""
+    store.write(
+        "iv_activities",
+        [
+            _stub("1", "2026-11-03T07:00:00"),
+            _stub("2", "2026-11-05T07:00:00"),
+            _stub("3", "2026-11-05T18:00:00"),
+        ],
+    )
+    store.write(
+        "iv_wellness",
+        [
+            wellness("2026-11-03", ctlLoad=160.0, atlLoad=160.0),
+            wellness("2026-11-05", ctlLoad=150.0, atlLoad=166.0),
+        ],
+    )
+
+    rows = store.sql(
+        "SELECT id, training_load, training_load_source FROM activities ORDER BY id"
+    ).fetchall()
+    # Two activities share 2026-11-05: the split isn't knowable, so neither gets one.
+    assert rows == [("1", 160, "day"), ("2", None, None), ("3", None, None)]
+
+    days = store.sql(
+        "SELECT date, training_load, fitness_load, activity_count FROM daily_load ORDER BY date"
+    ).fetchall()
+    assert days == [(date(2026, 11, 3), 160, 160, 1), (date(2026, 11, 5), 166, 150, 2)]
+
+
+def test_served_activity_load_wins_over_the_wellness_day(store):
+    store.write(
+        "iv_activities",
+        [{"id": "i9", "start_date_local": "2026-08-11T06:00:00", "source": "UPLOAD",
+          "icu_training_load": 60}],
+    )
+    store.write("iv_wellness", [wellness("2026-08-11", ctlLoad=60.0, atlLoad=60.0)])
+
+    row = store.sql("SELECT training_load, training_load_source FROM activities").fetchone()
+    assert row == (60, "activity")
