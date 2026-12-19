@@ -10,18 +10,28 @@ another's calendar — and Hevy has no DELETE to undo it with.
 
 import json
 import sys
+from pathlib import Path
 
-from trainer.config import Profile, profile_names
+from trainer.config import PROFILES, Profile, profile_names, write_json_atomic
 
 
 class WrongAthlete(RuntimeError):
     """The live account behind a profile's keys isn't the one recorded for it."""
 
 
-def recorded(profile: Profile) -> dict:
-    if not profile.identity_path.exists():
+def _read_identity(path: Path) -> dict:
+    if not path.exists():
         return {}
-    return json.loads(profile.identity_path.read_text())
+    return json.loads(path.read_text())
+
+
+def recorded(profile: Profile) -> dict:
+    return _read_identity(profile.identity_path)
+
+
+def recorded_for(name: str, base: Path | None = None) -> dict:
+    """Read a profile's identity.json directly without loading its `.env`."""
+    return _read_identity((base or PROFILES) / name / "identity.json")
 
 
 def record(
@@ -42,7 +52,7 @@ def record(
             f"Fix {profile.env_path}, or re-run with --reset-identity if the change is intended."
         )
     held[service] = {"id": str(account_id), "name": name}
-    profile.identity_path.write_text(json.dumps(held, indent=2) + "\n")
+    write_json_atomic(profile.identity_path, held)
 
 
 def confirm(profile: Profile, service: str, account_id, name: str | None) -> None:
@@ -62,13 +72,14 @@ def confirm(profile: Profile, service: str, account_id, name: str | None) -> Non
     print(f"writing to {service}: {name} (id {account_id}, profile {profile.name})", file=sys.stderr)
 
 
-def claimed_by(service: str, account_id, exclude: str) -> list[str]:
+def claimed_by(service: str, account_id, exclude: str, base: Path | None = None) -> list[str]:
     """Other profiles that already hold this account — two profiles, one athlete."""
+    root = base or PROFILES
     owners = []
-    for name in profile_names():
+    for name in profile_names(root):
         if name == exclude:
             continue
-        held = recorded(Profile.load(name)).get(service)
+        held = recorded_for(name, root).get(service)
         if held and held["id"] == str(account_id):
             owners.append(name)
     return owners

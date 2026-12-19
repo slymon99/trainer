@@ -2,7 +2,8 @@
 
 from trainer.hevy import HevyClient
 from trainer.intervals import IntervalsClient
+from trainer.stats import readiness
+from trainer.store import Store
 from trainer.strava import StravaClient
-from trainer.stats import readiness, rolling_median
 
-__all__ = ["HevyClient", "IntervalsClient", "StravaClient", "readiness", "rolling_median"]
+__all__ = ["HevyClient", "IntervalsClient", "Store", "StravaClient", "readiness"]

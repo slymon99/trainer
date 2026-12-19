@@ -91,7 +91,7 @@ pixi run sync     # incremental — safe to re-run any time
 pixi run sql      # see what's stored
 ```
 
-This lands every source in `profiles/<name>/data/warehouse/` as parquet, normalised and joined
+This lands every source in `profiles/<name>/data/warehouse.duckdb`, normalised and joined
 on activity id. The first run backfills a year; Strava's rate limit means
 per-rep detail arrives over a few runs, newest first. Everything downstream
 reads from here rather than the APIs — see
@@ -113,11 +113,12 @@ trainer/
   config.py          profiles — which athlete, whose keys, where their data lives
   identity.py        refuses writes if a profile's key belongs to someone else
   profiles.py        list / new / migrate / activate  (pixi run profiles)
-  http.py            timeouts, retries, rate-limit budget
-  tables.py          warehouse schemas and the API field mapping
-  store.py           parquet + DuckDB — read, merge, partition
+  http.py            timeouts, retries, rate-limit budget, shared ApiClient base
+  tables.py          warehouse schemas, API field mapping, columnar stream loader
+  store.py           single-file DuckDB warehouse — read, transactional upsert, views
   sync.py            incremental pull  (pixi run sync)
   query.py           ad-hoc SQL        (pixi run sql)
+  cli.py             unified CLI       (pixi run trainer <command>)
 docs/
   data-store.md          the tables, how to query them, how the sync decides
   reading-data.md        what each field means, which source to use

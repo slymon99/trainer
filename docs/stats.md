@@ -1,11 +1,15 @@
 # Basic training stats
 
-`trainer.stats.readiness(rows)` summarizes recent `hrv` and `resting_hr` values
-from `iv_wellness` against the same athlete's preceding baseline. It uses a
-seven-day baseline and a three-day recent window by default. A day is flagged
-when HRV is below the baseline mean by one baseline standard deviation or
+`trainer.stats.readiness(source)` summarizes recent `hrv` and `resting_hr` values
+from `iv_wellness` against the same athlete's preceding calendar-day baseline.
+Pass a `Store` directly or any iterable of row dicts (sorted chronologically by
+`date` automatically). It uses a seven-day baseline and a three-day recent
+window by default. A day is flagged when HRV is below the baseline mean by one
+baseline standard deviation (or below the mean if baseline SD is zero) or
 resting HR is at least 3 bpm above baseline; two flagged days produce
-`elevated`, one `mixed`, and none `normal`.
+`elevated`, one `mixed`, and none `normal`. All thresholds are keyword arguments
+with named module defaults (`HRV_SD_THRESHOLD`, `RHR_BPM_THRESHOLD`,
+`ELEVATED_SIGNAL_DAYS`).
 
 These are intentionally simple screening signals, not a medical assessment and
 not an automatic training prescription. Missing values are ignored, and too
@@ -13,16 +17,10 @@ few rows raise an error. Look at sleep, illness, soreness, heat, and subjective
 stress before acting on the result.
 
 ```python
-from trainer.stats import readiness
-from trainer.store import Store
+from trainer import Store, readiness
 
-rows = Store().sql("""
-    SELECT date, hrv, resting_hr
-    FROM iv_wellness
-    WHERE date >= current_date - INTERVAL 14 DAY
-    ORDER BY date
-""").fetchall()
-print(readiness([{"date": r[0], "hrv": r[1], "resting_hr": r[2]} for r in rows]))
+with Store(read_only=True) as store:
+    print(readiness(store))
 ```
 
 The design follows research showing that morning lnRMSSD/HRV is most useful

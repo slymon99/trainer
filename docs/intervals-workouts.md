@@ -89,7 +89,27 @@ a **blank line before and after** the block:
 - 10m 55%
 ```
 
-Nested repeats are not supported.
+Nested repeats are not supported. A repeat includes its last recovery step, so
+`4x` of work + rest ends on a rest just before the cooldown. Count it in the total
+time, or write the steps out if the final rest has to go.
+
+**Runs** use the same syntax with `type="Run"`. The parts that differ from rides
+were checked by parsing them through intervals.icu:
+
+| Want | Write | Parses to |
+|---|---|---|
+| Heart-rate range | `- 40m 66.7-74.4% HR` | `%hr`, against the Run sport settings' `max_hr`; decimals are kept |
+| Heart rate vs LTHR | `- 10m 71.5-79.5% LTHR` | `%lthr` |
+| Absolute pace range | `- 30s 6:15/mi-7:00/mi Pace` or `6:15-7:00/mi Pace` | `secs/mi` |
+| Pace zone | `- 34m Z2 Pace` | `pace_zone`, against `threshold_pace` |
+
+**There is no absolute-bpm target.** `130-145bpm`, `130-145bpm HR`, `130-145 HR`
+and `140bpm HR` all parse as a step with *no* target, and nothing reports an
+error. Convert a bpm range to `% HR` of the Run sport settings' `max_hr`, and
+check that `max_hr` first.
+
+Steps can be a time (`40m`) or a distance (`4.5mi`, `2km`, `400mtr`). intervals.icu
+estimates the other from the threshold pace.
 
 **Text cues:** any words before the duration become a step cue — `- Warmup 10m 60%`,
 `- Recovery 3m 50%`.

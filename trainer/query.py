@@ -5,8 +5,8 @@
     pixi run sql "SELECT date, ctl FROM iv_wellness ORDER BY date DESC LIMIT 7"
     pixi run sql --profile alex                   # another athlete's warehouse
 
-`pixi run sql` strips the quotes inside its argument, so for SQL containing
-string literals use one of these instead:
+`pixi run sql` strips quotes inside its argument, so for SQL containing string
+literals use one of these instead:
 
     pixi run python -m trainer.query "SELECT * FROM iv_events WHERE date > '2026-08-01'"
     echo "SELECT ..." | pixi run sql -
@@ -19,8 +19,9 @@ import csv
 import sys
 
 from trainer import tables
-from trainer.config import active_profile
+from trainer.config import ConfigError, active_profile, announce
 from trainer.store import VIEWS, Store
+from trainer.sync import print_summary
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -32,29 +33,31 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--profile", help="athlete profile (default: the active one)")
     args = parser.parse_args(argv)
 
-    store = Store(active_profile(args.profile).warehouse)
+    try:
+        profile = announce(active_profile(args.profile))
+    except ConfigError as exc:
+        raise SystemExit(str(exc)) from exc
 
-    if args.schema is not None:
-        return _schema(store, args.schema)
+    with Store(profile.warehouse, read_only=True) as store:
+        if args.schema is not None:
+            return _schema(store, args.schema)
 
-    query = sys.stdin.read() if args.query == "-" else args.query
-    if not query:
-        return _summary(store)
+        query = sys.stdin.read() if args.query == "-" else args.query
+        if not query:
+            return _summary(store)
 
-    result = store.sql(query)
-    if args.csv:
-        writer = csv.writer(sys.stdout)
-        writer.writerow(result.columns)
-        writer.writerows(result.fetchall())
-    else:
-        result.show(max_rows=args.limit)
-    return 0
+        result = store.sql(query)
+        if args.csv:
+            writer = csv.writer(sys.stdout, lineterminator="\n")
+            writer.writerow(result.columns)
+            writer.writerows(result.fetchall())
+        else:
+            result.show(max_rows=args.limit)
+        return 0
 
 
 def _summary(store: Store) -> int:
-    print(f"{'table':<22}{'rows':>10}  span")
-    for name, rows, first, last in store.summary():
-        print(f"{name:<22}{rows:>10,}  {f'{first} → {last}' if rows else 'empty'}")
+    print_summary(store, show_header=True)
     print(f"\nviews: {', '.join(VIEWS)}")
     print("Field reference: docs/data-store.md")
     return 0

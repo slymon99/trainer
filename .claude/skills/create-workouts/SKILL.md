@@ -1,6 +1,6 @@
 ---
 name: create-workouts
-description: Create, update, or delete planned workouts on the user's intervals.icu calendar. Use when asked to schedule a workout, build a training week or block, add intervals/structured sessions to the calendar, or modify/remove planned workouts on intervals.icu.
+description: Create, update, or delete planned workouts on the user's intervals.icu calendar. Use when asked to schedule a workout, build a training week or block, add intervals/structured sessions to the calendar, or modify/remove planned workouts on intervals.icu — rides and runs.
 ---
 
 # Create intervals.icu workouts
@@ -31,15 +31,19 @@ belongs to.
    progression, or intensity.
 2. Call `client.events(oldest=..., newest=...)` over the target range to see what's
    already on the calendar. Don't clobber completed or pre-existing sessions.
-3. Check the **sport settings** `ftp` for the activity type — that's what `%` targets
-   resolve against. Athlete-level `icu_ftp` is often `None` and doesn't matter.
+3. Check the **sport settings** for the activity type — that's what `%` targets
+   resolve against: `ftp` for rides, `max_hr` (for `% HR`) and `threshold_pace`
+   (for pace zones) for runs. Athlete-level `icu_ftp` is often `None` and doesn't
+   matter.
 
 ## Preserve the user's targets
 
 Preserve the user's target units exactly. `%FTP` is useful when the user asks for
 it, but never convert watts, heart rate, cadence, or RPE into another target.
+The one forced exception: intervals.icu has no absolute-bpm target, so a bpm range
+becomes `% HR` of the Run `max_hr`. State the bpm it resolves to.
 
-Two consequences worth knowing:
+Consequences worth knowing:
 
 - **`ftp` and `indoor_ftp` are separate fields.** If they diverge, the same workout
   means different watts indoors and out. Check both.

@@ -7,50 +7,49 @@
 
 Safe to re-run: every step works out what it already holds and asks only for
 what's missing. Strava's 100-requests-per-15-minutes is the binding constraint,
-so activity detail is fetched under a budget — a big backfill takes a few runs,
-and each one keeps what it got.
+so activity detail is fetched under a live budget — a big backfill takes a few
+runs, and each one keeps what it got.
 """
 
 import argparse
+import gzip
 import json
+import os
 import sys
+import tempfile
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
+import pyarrow as pa
 import requests
 
-from trainer.config import Profile, active_profile
+from trainer.config import ConfigError, NotConfigured, Profile, active_profile, announce
 from trainer.hevy import HevyClient
 from trainer.http import RateLimitExceeded
 from trainer.intervals import IntervalsClient
 from trainer.store import Store
 from trainer.strava import StravaClient
+from trainer.tables import streams_arrow
 
 # intervals.icu is not meaningfully rate limited — a year of calendar is one
 # request — so its windows are set by how far back data can still *change*,
 # not by what we can afford. Only Strava's steps economise.
-#
-# Wellness is re-fetched over this window every run: intervals.icu revises
-# CTL/ATL backwards as activities land, so yesterday's numbers change.
 WELLNESS_LOOKBACK = 45
-# Planned workouts get edited and deleted, so the calendar window is re-read
-# whole rather than merged. It reaches far enough forward to cover a whole
-# block pushed in advance, and far enough back that revising an old week's
-# prescription still lands here.
 EVENTS_PAST = 365
 EVENTS_FUTURE = 240
-# Activities are re-read whole over this window too: intervals.icu won't tell
-# us an activity was deleted, so the only way to notice is to stop finding it.
 ACTIVITIES_LOOKBACK = 365
-# How far back to reach when the warehouse is empty.
 FIRST_RUN_DAYS = 365
+
 # Stop this far short of Strava's wall, leaving room for an interactive query.
 BUDGET_RESERVE = 5
-# Hevy pages 10 workouts at a time, so a re-read costs one request per ten
-# sessions — at one or two gym sessions a week this window is a request or
-# three. Edits and deletions *older* than it are caught by the events feed,
-# which widens the window rather than being bounded by it.
+
+# Hevy pages 10 workouts at a time. Edits and deletions older than this window
+# are applied directly from Hevy's events feed without re-paging old history.
 HEVY_LOOKBACK = 30
+
+# Commit streams in small batches so memory stays bounded and partial progress
+# survives quota stops or interrupts.
+STREAM_BATCH_SIZE = 10
 
 STREAM_KEYS = [
     "time",
@@ -64,6 +63,8 @@ STREAM_KEYS = [
     "temp",
     "moving",
 ]
+
+_NOT_FOUND_MARKER = {"_not_found": True}
 
 
 class Sync:
@@ -87,6 +88,17 @@ class Sync:
         self._st = st
         self._hv = hv
         self.pending: list[str] = []
+
+    def close(self) -> None:
+        for client in (self._iv, self._st, self._hv):
+            if client is not None and hasattr(client, "close"):
+                client.close()
+
+    def __enter__(self) -> "Sync":
+        return self
+
+    def __exit__(self, *_) -> None:
+        self.close()
 
     # Clients, the profile and the raw cache are resolved on demand so a
     # wellness-only sync doesn't require Strava authorization to be set up.
@@ -121,21 +133,13 @@ class Sync:
         return self._hv
 
     def start_for(self, table: str, lookback: int) -> date:
-        """Where to resume: back from the watermark, or `--since` if given.
-
-        The lookback overlap is deliberate: it catches anything that landed
-        late, and on the steps that re-read whole it is what lets a deletion
-        be noticed. How far back is worth reaching depends on the API — see
-        the window constants above.
-        """
+        """Where to resume: back from the watermark, or `--since` if given."""
         if self.since is not None:
             return self.since
         held = self.store.max_date(table)
         if held is None:
             return self.today - timedelta(days=FIRST_RUN_DAYS)
         start = held - timedelta(days=lookback)
-        # A column added since older rows were written reads NULL there; reach
-        # back far enough to refill it. One-time: the rewrite carries the column.
         stale = self.store.missing_since(table)
         return start if stale is None else min(start, stale)
 
@@ -172,53 +176,52 @@ class Sync:
         return self.store.write("iv_athlete", snapshot)
 
     def hevy(self) -> int:
-        """Gym sessions and their sets, re-read whole over a rolling window.
+        """Sync gym sessions and sets: apply events directly, then refresh the short lookback."""
+        sync_started = datetime.now(timezone.utc).replace(microsecond=0)
+        events_written = self._apply_hevy_events()
 
-        Both tables are written from the same payload — Hevy nests the sets
-        inside the workout, so one walk fills both — and with the same replace
-        range, so a session deleted in the app disappears from both here.
-        """
-        start = min(self.start_for("hevy_workouts", HEVY_LOOKBACK), self._hevy_changed())
+        start = self.start_for("hevy_workouts", HEVY_LOOKBACK)
         workouts = self.hv.workouts(since=f"{start}T00:00:00Z")
         self.store.write("hevy_sets", _hevy_set_rows(workouts), replace_range=(start, self.today))
-        return self.store.write("hevy_workouts", workouts, replace_range=(start, self.today))
+        written = self.store.write("hevy_workouts", workouts, replace_range=(start, self.today))
+        self.store.set_meta("hevy_events_cursor", sync_started.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        return max(written, events_written)
 
     def hevy_templates(self, refresh: bool = False) -> int:
-        """The exercise catalogue. Static enough to fetch once and leave alone —
-        five requests, and it only changes when a custom exercise is added."""
+        """The exercise catalogue. Static enough to fetch once and leave alone."""
         if not refresh and self.store.count("hevy_exercise_templates"):
             return 0
         return self.store.write("hevy_exercise_templates", self.hv.exercise_templates())
 
-    def _hevy_changed(self) -> date:
-        """Date of the oldest session edited or deleted since the last sync.
+    def _apply_hevy_events(self) -> int:
+        """Apply updates and deletions reported by Hevy's events feed directly."""
+        cursor = self.store.get_meta("hevy_events_cursor")
+        if cursor is None:
+            row = self.store.sql("SELECT epoch(max(_synced_at)) FROM hevy_workouts").fetchone()
+            last = row[0] if row else None
+            if last is None:
+                return 0
+            cursor = datetime.fromtimestamp(last, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-        Re-reading the list endpoint can only ever show what still exists, so a
-        session deleted in the app would linger locally forever. The events feed
-        is the one place a deletion is reported; this turns it into a wider
-        replace range, which is what actually removes the row. Returns
-        `self.today` when nothing changed, so it never widens the window.
-        """
-        # Read as an epoch rather than a timestamp: handing a TIMESTAMPTZ back
-        # to Python makes DuckDB reach for pytz, and rendering it with strftime
-        # silently converts to local time while still stamping a 'Z' on it.
-        row = self.store.sql("SELECT epoch(max(_synced_at)) FROM hevy_workouts").fetchone()
-        last = row[0] if row else None
-        if last is None:
-            return self.today  # nothing held yet — the lookback governs
-        stamp = datetime.fromtimestamp(last, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        touched = [self.today]
-        for event in self.hv.workout_events(since=stamp):
+        deleted_ids: list[str] = []
+        updated_workouts: list[dict] = []
+        for event in self.hv.workout_events(since=cursor):
             if event.get("type") == "deleted":
-                # Only the id is given, so the date has to come from what we hold.
-                held = self.store.sql(
-                    "SELECT date FROM hevy_workouts WHERE id = ?", event.get("id")
-                ).fetchone()
-                if held and held[0]:
-                    touched.append(held[0])
-            elif started := (event.get("workout") or {}).get("start_time"):
-                touched.append(date.fromisoformat(started[:10]))
-        return min(touched)
+                if event.get("id") is not None:
+                    deleted_ids.append(str(event["id"]))
+            elif workout := event.get("workout"):
+                updated_workouts.append(workout)
+
+        if deleted_ids:
+            self.store.delete_ids("hevy_sets", deleted_ids, column="workout_id")
+            self.store.delete_ids("hevy_workouts", deleted_ids)
+
+        if updated_workouts:
+            updated_ids = [str(w["id"]) for w in updated_workouts if w.get("id") is not None]
+            self.store.delete_ids("hevy_sets", updated_ids, column="workout_id")
+            self.store.write("hevy_sets", _hevy_set_rows(updated_workouts))
+            return self.store.write("hevy_workouts", updated_workouts)
+        return 0
 
     def strava_summaries(self) -> int:
         """Strava's own activity list — the index, one request per 200 rides.
@@ -240,87 +243,138 @@ class Sync:
         """Full detail (and therefore laps) for activities that lack it.
 
         One request each, so this is what the rate limit actually bites on.
-        Responses are cached as raw JSON — an activity never changes once
+        Responses are cached as compressed JSON — an activity never changes once
         uploaded, and re-deriving tables from disk beats re-fetching.
         """
         wanted = self._needing_detail(refresh)
-        todo, deferred = self._afford(wanted, budget, None if refresh else self._detail_cache)
-        if deferred:
-            self.pending.append(f"{deferred} activities still need detail")
+        free, paid = self._split_cached(wanted, None if refresh else self._detail_stem)
 
         details: list[dict] = []
         laps: list[dict] = []
+        deferred = 0
         try:
-            for activity_id in todo:
-                detail = self._detail(activity_id, refresh)
+            for activity_id in free:
+                detail = self._detail(activity_id, refresh=False)
                 if detail is None:
                     continue
                 details.append(detail)
-                laps += [
-                    {**lap, "activity": {"id": activity_id}}
-                    for lap in detail.get("laps") or []
-                ]
+                laps += _lap_rows(activity_id, detail)
+
+            if paid:
+                deferred = self._run_paid(
+                    paid,
+                    budget,
+                    lambda aid: self._collect_detail(aid, refresh, details, laps),
+                )
         finally:
-            # Written even if the quota runs out mid-loop: one merge per table
-            # rather than one per activity, and nothing fetched is thrown away.
-            self.store.write("strava_activities", details)
-            self.store.write("strava_laps", laps)
+            if details:
+                if refresh:
+                    self.store.delete_ids(
+                        "strava_laps", [str(d["id"]) for d in details], column="activity_id"
+                    )
+                self.store.write("strava_activities", details)
+                self.store.write("strava_laps", laps)
+
+        if deferred:
+            self.pending.append(f"{deferred} activities still need detail")
         return len(details)
+
+    def _collect_detail(
+        self, activity_id: str, refresh: bool, details: list[dict], laps: list[dict]
+    ) -> None:
+        detail = self._detail(activity_id, refresh=refresh)
+        if detail is None:
+            return
+        details.append(detail)
+        laps += _lap_rows(activity_id, detail)
 
     def strava_streams(self, budget: int) -> int:
         """Per-second series. Opt-in: one request and ~10k rows per activity."""
         if budget <= 0:
             return 0
         have = self.store.ids("strava_streams", column="activity_id")
-        wanted = [
-            r[0]
-            for r in self.store.sql(
-                "SELECT id FROM strava_activities WHERE has_detail ORDER BY date DESC"
-            ).fetchall()
-            if r[0] not in have
-        ]
-        todo, deferred = self._afford(wanted, budget, self._stream_cache)
+        candidates = self.store.sql(
+            "SELECT id, date FROM strava_activities WHERE has_detail ORDER BY date DESC"
+        ).fetchall()
+        dates = {r[0]: r[1] for r in candidates if r[0] not in have}
+        wanted = list(dates)
+        free, paid = self._split_cached(wanted, self._stream_stem)
+
+        written = 0
+        pending_tables: list[pa.Table] = []
+
+        def flush() -> None:
+            nonlocal written
+            if not pending_tables:
+                return
+            combined = (
+                pending_tables[0] if len(pending_tables) == 1 else pa.concat_tables(pending_tables)
+            )
+            pending_tables.clear()
+            written += self.store.write_arrow("strava_streams", combined)
+
+        def handle(activity_id: str) -> None:
+            tbl = self._streams_arrow(activity_id, dates[activity_id])
+            if tbl.num_rows > 0:
+                pending_tables.append(tbl)
+                if len(pending_tables) >= STREAM_BATCH_SIZE:
+                    flush()
+
+        deferred = 0
+        try:
+            for activity_id in free:
+                handle(activity_id)
+            if paid:
+                deferred = self._run_paid(paid, budget, handle)
+        finally:
+            flush()
+
         if deferred:
             self.pending.append(f"{deferred} activities still need streams")
-
-        rows: list[dict] = []
-        try:
-            for activity_id in todo:
-                rows += self._streams(activity_id)
-        finally:
-            self.store.write("strava_streams", rows)
-        return len(rows)
+        return written
 
     # --- helpers -----------------------------------------------------------
 
-    def _afford(self, wanted: list[str], budget: int, cache=None) -> tuple[list[str], int]:
-        """Split the work into what the quota allows now and what waits.
+    def _split_cached(self, wanted: list[str], stem_fn) -> tuple[list[str], list[str]]:
+        if stem_fn is None:
+            return [], list(wanted)
+        free = [a for a in wanted if _has_cache(stem_fn(a))]
+        paid = [a for a in wanted if not _has_cache(stem_fn(a))]
+        return free, paid
 
-        Anything already cached on disk is free and never counts against the
-        budget, so a re-run after a stop is mostly disk reads.
+    def _run_paid(self, paid: list[str], budget: int, work) -> int:
+        """Run `work(item)` up to `budget` and Strava's live quota, returning deferred count.
+
+        Checks `self.st.budget.remaining` before every call so a sync started
+        mid-window stops cleanly at BUDGET_RESERVE instead of hitting 429.
         """
-        free = [a for a in wanted if cache and cache(a).exists()]
-        paid = [a for a in wanted if not (cache and cache(a).exists())]
-        if not paid:
-            return free, 0  # nothing to buy — don't even authorize with Strava
-        allowed = min(budget, max(0, self.st.budget.remaining - BUDGET_RESERVE))
-        return free + paid[:allowed], max(0, len(paid) - allowed)
+        if budget <= 0 or not paid:
+            return len(paid)
 
-    def _detail_cache(self, activity_id: str) -> Path:
-        return self.raw / f"{activity_id}.json"
+        calls = 0
+        # Track allowance locally too so static mocks that don't mutate budget still cap cleanly.
+        allowance = min(budget, max(0, self.st.budget.remaining - BUDGET_RESERVE))
+        for idx, item in enumerate(paid):
+            if calls >= budget or allowance <= 0:
+                return len(paid) - idx
+            before = self.st.budget
+            work(item)
+            calls += 1
+            after = self.st.budget
+            if after != before:
+                allowance = min(budget - calls, max(0, after.remaining - BUDGET_RESERVE))
+            else:
+                allowance -= 1
+        return 0
 
-    def _stream_cache(self, activity_id: str) -> Path:
-        return self.raw / "streams" / f"{activity_id}.json"
+    def _detail_stem(self, activity_id: str) -> Path:
+        return self.raw / str(activity_id)
+
+    def _stream_stem(self, activity_id: str) -> Path:
+        return self.raw / "streams" / str(activity_id)
 
     def _needing_detail(self, refresh: bool) -> list[str]:
-        """Activity ids known to either source but without laps stored.
-
-        intervals.icu is included because it may know about a ride Strava's
-        list endpoint hasn't returned in our window. Its own `i…` ids (Garmin,
-        uploads, manual) are swapped for the Strava twin it names, and dropped
-        when there is none — Strava would answer them with a 404 on every run. Newest first, so a budget-capped run covers the block you're
-        most likely reviewing.
-        """
+        """Activity ids known to either source but without laps stored."""
         clause = "" if refresh else "WHERE NOT COALESCE(has_detail, false)"
         rows = self.store.sql(
             f"""
@@ -337,46 +391,68 @@ class Sync:
         return [r[0] for r in rows]
 
     def _detail(self, activity_id: str, refresh: bool = False) -> dict | None:
-        cached = self._detail_cache(activity_id)
-        if cached.exists() and not refresh:
-            return json.loads(cached.read_text())
+        stem = self._detail_stem(activity_id)
+        if not refresh and (cached := _read_cache(stem)) is not None:
+            return None if cached.get("_not_found") else cached
         try:
             detail = self.st.activity(activity_id)
         except requests.HTTPError as exc:  # one unreadable activity shouldn't end the run
             print(f"  ! {activity_id}: {exc}", file=sys.stderr)
+            if exc.response is not None and exc.response.status_code == 404:
+                _write_cache(stem, _NOT_FOUND_MARKER)
             return None
-        cached.parent.mkdir(parents=True, exist_ok=True)
-        cached.write_text(json.dumps(detail))
+        _write_cache(stem, detail)
         return detail
 
-    def _streams(self, activity_id: str) -> list[dict]:
-        cached = self._stream_cache(activity_id)
-        if cached.exists():
-            payload = json.loads(cached.read_text())
-        else:
+    def _streams_arrow(self, activity_id: str, day: date | None) -> pa.Table:
+        stem = self._stream_stem(activity_id)
+        payload = _read_cache(stem)
+        if payload is None:
             try:
                 payload = self.st.activity_streams(activity_id, keys=STREAM_KEYS)
             except requests.HTTPError as exc:
                 print(f"  ! streams {activity_id}: {exc}", file=sys.stderr)
-                return []
-            cached.parent.mkdir(parents=True, exist_ok=True)
-            cached.write_text(json.dumps(payload))
-        return _stream_rows(activity_id, payload, self._activity_date(activity_id))
+                return streams_arrow(activity_id, {}, day)
+            _write_cache(stem, payload)
+        return streams_arrow(activity_id, payload, day)
 
-    def _activity_date(self, activity_id: str) -> date | None:
-        row = self.store.sql(
-            "SELECT date FROM strava_activities WHERE id = ?", activity_id
-        ).fetchone()
-        return row[0] if row else None
+
+def _lap_rows(activity_id: str, detail: dict) -> list[dict]:
+    return [{**lap, "activity": {"id": activity_id}} for lap in detail.get("laps") or []]
+
+
+def _has_cache(stem: Path) -> bool:
+    return stem.with_suffix(".json.gz").exists() or stem.with_suffix(".json").exists()
+
+
+def _read_cache(stem: Path) -> dict | None:
+    gz = stem.with_suffix(".json.gz")
+    if gz.exists():
+        with gzip.open(gz, "rt", encoding="utf-8") as handle:
+            return json.load(handle)
+    plain = stem.with_suffix(".json")
+    if plain.exists():
+        return json.loads(plain.read_text(encoding="utf-8"))
+    return None
+
+
+def _write_cache(stem: Path, payload: dict) -> None:
+    target = stem.with_suffix(".json.gz")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as raw_handle:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw_handle, mtime=0) as gz:
+                gz.write(json.dumps(payload).encode("utf-8"))
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _hevy_set_rows(workouts: list[dict]) -> list[dict]:
-    """Flatten Hevy's nested workout payload into one row per set.
-
-    `index` is carried down from the payload where present and falls back to
-    position, because the pair (exercise_index, set_index) is the merge key —
-    a null there would collapse a whole session onto one row.
-    """
+    """Flatten Hevy's nested workout payload into one row per set."""
     rows = []
     for workout in workouts:
         day = date.fromisoformat(workout["start_time"][:10])
@@ -400,19 +476,6 @@ def _hevy_set_rows(workouts: list[dict]) -> list[dict]:
     return rows
 
 
-def _stream_rows(activity_id: str, payload: dict, day: date | None) -> list[dict]:
-    """Transpose Strava's column-per-key streams into one row per sample."""
-    offsets = (payload.get("time") or {}).get("data") or []
-    series = {k: (v or {}).get("data") or [] for k, v in payload.items() if k != "time"}
-    rows = []
-    for i, offset in enumerate(offsets):
-        row = {"activity_id": activity_id, "date": day, "t": offset}
-        for key, values in series.items():
-            row[key] = values[i] if i < len(values) else None
-        rows.append(row)
-    return rows
-
-
 def _chunks(start: date, end: date, days: int = 365):
     """Split a long span into windows the APIs will answer in one response."""
     cursor = start
@@ -433,6 +496,17 @@ STEPS = (
     "lifts",
     "exercises",
 )
+
+
+def print_summary(store: Store, *, show_header: bool = False) -> None:
+    if show_header:
+        print(f"{'table':<22}{'rows':>10}  span")
+    for name, rows, first, last in store.summary():
+        span = f"{first} → {last}" if rows else "empty"
+        if show_header:
+            print(f"{name:<22}{rows:>10,}  {span}")
+        else:
+            print(f"  {name:<20} {rows:>9,} rows   {span}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -465,42 +539,45 @@ def main(argv: list[str] | None = None) -> int:
     if unknown:
         parser.error(f"unknown step(s): {', '.join(sorted(unknown))}. Known: {', '.join(STEPS)}")
 
-    profile = active_profile(args.profile)
-    store = Store(profile.warehouse)
-    sync = Sync(store, today=args.today, since=args.since, profile=profile)
-    plan = {
-        "wellness": sync.wellness,
-        "events": sync.events,
-        "activities": sync.activities,
-        "athlete": sync.athlete,
-        "strava": sync.strava_summaries,
-        "details": lambda: sync.strava_details(args.details, refresh=args.refresh),
-        "streams": lambda: sync.strava_streams(args.streams),
-        "lifts": sync.hevy,
-        "exercises": lambda: sync.hevy_templates(refresh=args.refresh),
-    }
+    try:
+        profile = announce(active_profile(args.profile))
+    except ConfigError as exc:
+        raise SystemExit(str(exc)) from exc
 
     stopped_early = False
-    for name in steps:
-        try:
-            written = plan[name]()
-        except RateLimitExceeded as exc:
-            print(f"\n{exc}", file=sys.stderr)
-            stopped_early = True
-            break
-        except SystemExit as exc:  # a service this athlete hasn't set up — not every profile has all three
-            print(f"  {name:<11} skipped — {exc}")
-            continue
-        print(f"  {name:<11} {written:>7,} rows")
+    with Store(profile.warehouse) as store, Sync(
+        store, today=args.today, since=args.since, profile=profile
+    ) as sync:
+        plan = {
+            "wellness": sync.wellness,
+            "events": sync.events,
+            "activities": sync.activities,
+            "athlete": sync.athlete,
+            "strava": sync.strava_summaries,
+            "details": lambda: sync.strava_details(args.details, refresh=args.refresh),
+            "streams": lambda: sync.strava_streams(args.streams),
+            "lifts": sync.hevy,
+            "exercises": lambda: sync.hevy_templates(refresh=args.refresh),
+        }
 
-    print()
-    for name, rows, first, last in store.summary():
-        span = f"{first} → {last}" if rows else "empty"
-        print(f"  {name:<20} {rows:>9,} rows   {span}")
-    if sync._st is not None:
-        print(f"\n  strava budget: {sync.st.budget.remaining} requests left in this window")
-    for note in sync.pending:
-        print(f"  pending: {note} — re-run to continue")
+        for name in steps:
+            try:
+                written = plan[name]()
+            except RateLimitExceeded as exc:
+                print(f"\n{exc}", file=sys.stderr)
+                stopped_early = True
+                break
+            except NotConfigured as exc:  # a service this athlete hasn't set up
+                print(f"  {name:<11} skipped — {exc}")
+                continue
+            print(f"  {name:<11} {written:>7,} rows")
+
+        print()
+        print_summary(store)
+        if sync._st is not None:
+            print(f"\n  strava budget: {sync.st.budget.remaining} requests left in this window")
+        for note in sync.pending:
+            print(f"  pending: {note} — re-run to continue")
 
     return 1 if stopped_early else 0
 

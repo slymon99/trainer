@@ -1,31 +1,25 @@
-"""The local warehouse: normalised parquet on disk, queried with DuckDB.
+"""The local warehouse: a single DuckDB database per athlete profile.
 
-Each athlete profile has its own warehouse. Layout — one directory per table,
-partitioned by month of the row's date:
+Each athlete profile gets one self-contained database file:
 
-    profiles/<name>/data/warehouse/iv_wellness/month=2026-08/data_0.parquet
+    profiles/<name>/data/warehouse.duckdb
 
-Partitioning is for *incremental writes*, not query speed: a sync touches one
-or two months and rewrites only those files. Everything is small enough that
-queries just scan the lot.
-
-Writes are merge-on-key. Re-syncing a window you already have is a no-op that
-costs one file rewrite, so scripts can be re-run freely — which is the point of
-storing this at all, given Strava allows 100 requests per 15 minutes.
+Tables carry explicit PRIMARY KEY constraints and evolve automatically via
+`ALTER TABLE ADD COLUMN` when new fields are added to `trainer/tables.py`.
+Writes are transactional (`DELETE` for `replace_range` + `INSERT OR REPLACE`),
+so re-syncing is idempotent and an interrupted write rolls back cleanly.
 
     from trainer.store import Store
 
-    store = Store()          # the active profile's warehouse
-    store.sql("SELECT date, ctl, atl FROM iv_wellness ORDER BY date DESC LIMIT 7").show()
+    with Store() as store:
+        store.sql("SELECT date, ctl, atl FROM iv_wellness ORDER BY date DESC LIMIT 7").show()
 """
 
-import shutil
-from datetime import date, timedelta
+from datetime import date
 from pathlib import Path
 
 import duckdb
 import pyarrow as pa
-import pyarrow.parquet as pq
 
 from trainer import tables
 from trainer.config import active_profile
@@ -115,66 +109,100 @@ VIEWS = {
     """,
 }
 
+_META_DDL = "CREATE TABLE IF NOT EXISTS _meta (key VARCHAR PRIMARY KEY, value VARCHAR)"
+
+
+def _resolve_db_path(path: Path | str | None) -> Path | str:
+    if path is None:
+        return active_profile().warehouse
+    if str(path) == ":memory:":
+        return ":memory:"
+    candidate = Path(path)
+    if candidate.suffix == ".duckdb":
+        return candidate
+    return candidate / "warehouse.duckdb"
+
 
 class Store:
-    def __init__(self, root: Path | str | None = None):
-        self.root = Path(root) if root is not None else active_profile().warehouse
+    def __init__(self, path: Path | str | None = None, *, read_only: bool = False):
+        self.path: Path | str = _resolve_db_path(path)
+        self.read_only = read_only
         self._con: duckdb.DuckDBPyConnection | None = None
-        self._empties: dict[str, pa.Table] = {}
 
-    # --- layout ------------------------------------------------------------
+    def close(self) -> None:
+        if self._con is not None:
+            self._con.close()
+            self._con = None
 
-    def table_dir(self, table: Table) -> Path:
-        return self.root / table.name
+    def __enter__(self) -> "Store":
+        return self
 
-    def _glob(self, table: Table) -> str:
-        """Read pattern. Partitioned tables nest one level; the rest don't."""
-        pattern = "*/*.parquet" if table.partitioned else "*.parquet"
-        return str(self.table_dir(table) / pattern)
+    def __exit__(self, *_) -> None:
+        self.close()
 
-    def _files(self, table: Table) -> list[Path]:
-        pattern = "*/*.parquet" if table.partitioned else "*.parquet"
-        return sorted(self.table_dir(table).glob(pattern))
-
-    # --- reading -----------------------------------------------------------
+    # --- connection & schema -----------------------------------------------
 
     @property
     def con(self) -> duckdb.DuckDBPyConnection:
         if self._con is None:
-            self._con = duckdb.connect()
-            for table in tables.TABLES.values():
-                self._define(table)
-            for name, body in VIEWS.items():
-                self._con.execute(f"CREATE OR REPLACE VIEW {name} AS {body}")
+            if self.path == ":memory:":
+                self._con = duckdb.connect(":memory:")
+                self._init_schema(self._con)
+            elif self.read_only:
+                if not self.path.exists():
+                    # Empty warehouse in read-only mode: expose empty tables/views
+                    # in memory so queries return empty results instead of failing.
+                    self._con = duckdb.connect(":memory:")
+                    self._init_schema(self._con)
+                else:
+                    self._con = duckdb.connect(str(self.path), read_only=True)
+            else:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                self._con = duckdb.connect(str(self.path))
+                self._init_schema(self._con)
         return self._con
 
-    def _define(self, table: Table) -> None:
-        """(Re)define a table's view over its parquet files.
+    def _init_schema(self, con: duckdb.DuckDBPyConnection) -> None:
+        con.execute(_META_DDL)
+        for spec in tables.TABLES.values():
+            con.execute(spec.create_sql())
+            existing = {r[1] for r in con.execute(f"PRAGMA table_info('{spec.name}')").fetchall()}
+            added = False
+            for col in spec.schema:
+                if col.name not in existing:
+                    con.execute(
+                        f"ALTER TABLE {spec.name} ADD COLUMN {col.name} {tables.duckdb_type(col.type)}"
+                    )
+                    added = True
+            if added and spec.date_column is not None:
+                earliest = con.execute(f"SELECT min({spec.date_column}) FROM {spec.name}").fetchone()[0]
+                if earliest is not None:
+                    self._record_missing_since(con, spec.name, earliest)
+        for name, body in VIEWS.items():
+            con.execute(f"CREATE OR REPLACE VIEW {name} AS {body}")
 
-        Unioning by name against an empty table of the declared schema means a
-        column added to tables.py later reads back as NULL from older files
-        instead of failing the query.
-        """
-        con = self._con
-        empty = f"{table.name}__schema"
-        # A native temp table, not a registered Arrow one: DuckDB pushes join
-        # bloom filters into every scan, and its PyArrow scan rejects them.
-        staging = f"{empty}__arrow"
-        con.register(staging, table.schema.empty_table())
-        con.execute(f"CREATE OR REPLACE TEMP TABLE {empty} AS SELECT * FROM {staging}")
-        con.unregister(staging)
+    def _record_missing_since(
+        self, con: duckdb.DuckDBPyConnection, table: str, earliest: date
+    ) -> None:
+        key = f"missing_since:{table}"
+        row = con.execute("SELECT value FROM _meta WHERE key = ?", [key]).fetchone()
+        if row and row[0]:
+            earliest = min(earliest, date.fromisoformat(row[0]))
+        con.execute("INSERT OR REPLACE INTO _meta (key, value) VALUES (?, ?)", [key, str(earliest)])
 
-        columns = ", ".join(f.name for f in table.schema)
-        if self._files(table):
-            body = (
-                f"SELECT {columns} FROM ("
-                f"  SELECT * FROM read_parquet('{self._glob(table)}', union_by_name=true)"
-                f"  UNION ALL BY NAME SELECT * FROM {empty}"
-                f")"
-            )
+    # --- metadata ----------------------------------------------------------
+
+    def get_meta(self, key: str) -> str | None:
+        row = self.con.execute("SELECT value FROM _meta WHERE key = ?", [key]).fetchone()
+        return row[0] if row else None
+
+    def set_meta(self, key: str, value: str | None) -> None:
+        if value is None:
+            self.con.execute("DELETE FROM _meta WHERE key = ?", [key])
         else:
-            body = f"SELECT {columns} FROM {empty}"
-        con.execute(f"CREATE OR REPLACE VIEW {table.name} AS {body}")
+            self.con.execute("INSERT OR REPLACE INTO _meta (key, value) VALUES (?, ?)", [key, value])
+
+    # --- reading -----------------------------------------------------------
 
     def sql(self, query: str, *params) -> duckdb.DuckDBPyRelation:
         """Run a query against the warehouse. Every table and view is in scope."""
@@ -189,29 +217,27 @@ class Store:
         return row[0] if row else None
 
     def ids(self, table: str, column: str = "id", where: str = "true") -> set[str]:
-        rows = self.sql(f"SELECT DISTINCT {column} FROM {table} WHERE {where}").fetchall()
+        spec = tables.get(table)
+        if column not in spec.column_names:
+            raise ValueError(f"{spec.name} has no column {column!r}")
+        rows = self.sql(f"SELECT DISTINCT {column} FROM {spec.name} WHERE {where}").fetchall()
         return {r[0] for r in rows if r[0] is not None}
 
     def missing_since(self, table: str) -> date | None:
-        """Earliest date held in files written before a declared column existed.
+        """Earliest date held when a new column was added to `table` via ALTER TABLE.
 
-        Those rows read back NULL for the new column, which looks exactly like
-        "the API sent nothing". Writes always carry the full schema, so a file
-        lacking a column is old by definition — and re-fetching back to here
-        fills it in once, after which no file lacks it.
+        Allows watermark-based sync steps to reach back once and populate the
+        newly added column, then clears automatically once that span is written.
         """
         spec = tables.get(table)
         if spec.date_column is None:
             return None
-        declared = set(spec.schema.names)
-        old = [str(f) for f in self._files(spec) if declared - set(pq.read_schema(f).names)]
-        if not old:
-            return None
-        return self.con.execute(
-            f"SELECT min({spec.date_column}) FROM read_parquet(?, union_by_name=true)", [old]
-        ).fetchone()[0]
+        value = self.get_meta(f"missing_since:{spec.name}")
+        return date.fromisoformat(value) if value else None
 
     def count(self, table: str) -> int:
+        if table not in tables.TABLES and table not in VIEWS:
+            raise KeyError(f"unknown table or view {table!r}")
         return self.sql(f"SELECT count(*) FROM {table}").fetchone()[0]
 
     def summary(self) -> list[tuple]:
@@ -235,127 +261,138 @@ class Store:
     ) -> int:
         """Merge API payloads into a table, returning the number merged in.
 
-        Rows are keyed by the table's `key`; an incoming row replaces the held
-        one. `replace_range` additionally drops held rows in that date span
-        before merging, which is how a re-fetched window notices deletions —
-        a workout removed from the calendar has to disappear here too.
+        Rows are keyed by the table's primary `key`; an incoming row replaces
+        the held one. `replace_range` additionally drops held rows in that date
+        span before inserting, which is how a re-fetched window notices deletions.
         """
         spec = tables.get(table)
         rows = spec.rows(payloads)
         if not rows and replace_range is None:
             return 0
-
         arrow = pa.Table.from_pylist(rows, schema=spec.schema)
-        source = f"{spec.name}__incoming"
-        self._empties[source] = arrow
-        self.con.register(source, arrow)
-        try:
-            self._merge(spec, source, replace_range)
-        finally:
-            self.con.unregister(source)
-            self._empties.pop(source, None)
-        return len(rows)
+        return self.write_arrow(table, arrow, replace_range=replace_range)
 
-    def _merge(
+    def write_arrow(
         self,
+        table: str,
+        arrow: pa.Table,
+        *,
+        replace_range: tuple[date, date] | None = None,
+    ) -> int:
+        """Atomically upsert an Arrow table matching `table`'s schema."""
+        spec = tables.get(table)
+        if arrow.num_rows == 0 and replace_range is None:
+            return 0
+
+        con = self.con
+        staging = f"_incoming_{spec.name}"
+        cols = ", ".join(spec.column_names)
+        pk = ", ".join(spec.key)
+
+        con.begin()
+        try:
+            if replace_range is not None:
+                con.execute(
+                    f"DELETE FROM {spec.name} WHERE {spec.date_column} BETWEEN ? AND ?",
+                    list(replace_range),
+                )
+            if arrow.num_rows > 0:
+                con.register(staging, arrow)
+                try:
+                    # Deduplicate within the incoming batch (keeping the last row) so
+                    # overlapping API chunks never trigger a duplicate-key error.
+                    con.execute(
+                        f"INSERT OR REPLACE INTO {spec.name} ({cols}) "
+                        f"SELECT {cols} FROM ("
+                        f"  SELECT *, row_number() OVER () AS _ord FROM {staging}"
+                        f") QUALIFY row_number() OVER (PARTITION BY {pk} ORDER BY _ord DESC) = 1"
+                    )
+                finally:
+                    con.unregister(staging)
+            self._maybe_clear_missing_since(con, spec, replace_range)
+            con.commit()
+        except BaseException:
+            con.rollback()
+            raise
+        return arrow.num_rows
+
+    def _maybe_clear_missing_since(
+        self,
+        con: duckdb.DuckDBPyConnection,
         spec: Table,
-        source: str,
         replace_range: tuple[date, date] | None,
     ) -> None:
+        key = f"missing_since:{spec.name}"
+        row = con.execute("SELECT value FROM _meta WHERE key = ?", [key]).fetchone()
+        if not row or not row[0]:
+            return
+        if spec.date_column is None or (
+            replace_range is not None and replace_range[0] <= date.fromisoformat(row[0])
+        ):
+            con.execute("DELETE FROM _meta WHERE key = ?", [key])
+
+    def delete_ids(self, table: str, ids: list[str], *, column: str = "id") -> int:
+        """Delete rows whose `column` is in `ids`. Returns the number of rows deleted."""
+        spec = tables.get(table)
+        if column not in spec.column_names:
+            raise ValueError(f"{spec.name} has no column {column!r}")
+        clean = [str(i) for i in ids if i is not None]
+        if not clean:
+            return 0
         con = self.con
-        columns = ", ".join(f.name for f in spec.schema)
-        key = ", ".join(spec.key)
-        partitions = self._partitions(spec, source, replace_range)
-
-        # Held rows are pulled in only for the partitions being rewritten, so a
-        # sync costs one month of I/O rather than the whole table.
-        keep = f"{_partition_filter(spec, partitions)}"
-        if replace_range is not None:
-            keep += f" AND NOT ({spec.date_column} BETWEEN ? AND ?)"
-        params = list(replace_range) if replace_range is not None else []
-
-        # Materialised before the COPY, which overwrites the files being read.
-        con.execute(
-            f"""
-            CREATE OR REPLACE TEMP TABLE _merged AS
-            SELECT {columns} FROM (
-                SELECT *, row_number() OVER (PARTITION BY {key} ORDER BY _incoming DESC) AS _rn
-                FROM (
-                    SELECT {columns}, true AS _incoming FROM {source}
-                    UNION ALL
-                    SELECT {columns}, false AS _incoming FROM {spec.name} WHERE {keep}
-                )
-            ) WHERE _rn = 1
-            """,
-            params,
-        )
-
-        self.table_dir(spec).mkdir(parents=True, exist_ok=True)
-        if spec.partitioned:
-            self._copy_partitioned(spec, partitions)
-        else:
+        con.begin()
+        try:
+            before = con.execute(f"SELECT count(*) FROM {spec.name}").fetchone()[0]
             con.execute(
-                f"COPY (SELECT * FROM _merged ORDER BY {key}) "
-                f"TO '{self.table_dir(spec) / 'data.parquet'}' (FORMAT PARQUET)"
+                f"DELETE FROM {spec.name} WHERE {column} IN (SELECT unnest(?::VARCHAR[]))",
+                [clean],
             )
-        con.execute("DROP TABLE _merged")
-        self._define(spec)
+            after = con.execute(f"SELECT count(*) FROM {spec.name}").fetchone()[0]
+            con.commit()
+            return before - after
+        except BaseException:
+            con.rollback()
+            raise
 
-    def _copy_partitioned(self, spec: Table, partitions: set[str]) -> None:
+    # --- legacy Parquet import ---------------------------------------------
+
+    def import_parquet_dir(self, parquet_root: Path) -> dict[str, int]:
+        """One-time migration helper: load legacy per-month Parquet directories into DuckDB."""
+        counts: dict[str, int] = {}
         con = self.con
-        # OVERWRITE_OR_IGNORE replaces the files in the partitions this write
-        # touches and leaves every other month alone; plain OVERWRITE would
-        # empty the whole table directory first.
-        con.execute(
-            f"""
-            COPY (
-                SELECT *, strftime({spec.date_column}, '%Y-%m') AS month
-                FROM _merged ORDER BY {", ".join(spec.key)}
-            ) TO '{self.table_dir(spec)}'
-            (FORMAT PARQUET, PARTITION_BY (month), OVERWRITE_OR_IGNORE)
-            """
-        )
-        # A partition emptied by replace_range writes no file, so the stale one
-        # would survive. Clear those directories explicitly.
-        surviving = {
-            r[0]
-            for r in con.execute(
-                f"SELECT DISTINCT strftime({spec.date_column}, '%Y-%m') FROM _merged"
-            ).fetchall()
-        }
-        for month in partitions - surviving:
-            shutil.rmtree(self.table_dir(spec) / f"month={month}", ignore_errors=True)
-
-    def _partitions(
-        self,
-        spec: Table,
-        source: str,
-        replace_range: tuple[date, date] | None,
-    ) -> set[str]:
-        """Months this write touches: those in the incoming rows, plus every
-        month the replaced range spans (which may now be empty)."""
-        if not spec.partitioned:
-            return set()
-        months = {
-            r[0]
-            for r in self.con.execute(
-                f"SELECT DISTINCT strftime({spec.date_column}, '%Y-%m') FROM {source}"
-            ).fetchall()
-            if r[0] is not None
-        }
-        if replace_range is not None:
-            start, end = replace_range
-            cursor = start.replace(day=1)
-            while cursor <= end:
-                months.add(cursor.strftime("%Y-%m"))
-                cursor = (cursor.replace(day=28) + timedelta(days=7)).replace(day=1)
-        return months
-
-
-def _partition_filter(spec: Table, partitions: set[str]) -> str:
-    if not spec.partitioned:
-        return "true"
-    if not partitions:
-        return "false"
-    listed = ", ".join(f"'{m}'" for m in sorted(partitions))
-    return f"strftime({spec.date_column}, '%Y-%m') IN ({listed})"
+        for name, spec in tables.TABLES.items():
+            table_dir = parquet_root / name
+            files = sorted(table_dir.rglob("*.parquet")) if table_dir.is_dir() else []
+            if not files:
+                counts[name] = 0
+                continue
+            str_files = [str(f) for f in files]
+            present = {
+                r[0]
+                for r in con.execute(
+                    "DESCRIBE SELECT * FROM read_parquet(?, union_by_name=true)", [str_files]
+                ).fetchall()
+            }
+            select_exprs = [
+                f"{col.name}::{tables.duckdb_type(col.type)} AS {col.name}"
+                if col.name in present
+                else f"NULL::{tables.duckdb_type(col.type)} AS {col.name}"
+                for col in spec.schema
+            ]
+            cols = ", ".join(spec.column_names)
+            pk = ", ".join(spec.key)
+            con.begin()
+            try:
+                con.execute(
+                    f"INSERT OR REPLACE INTO {name} ({cols}) "
+                    f"SELECT {', '.join(select_exprs)} "
+                    f"FROM read_parquet(?, union_by_name=true) "
+                    f"QUALIFY row_number() OVER (PARTITION BY {pk}) = 1",
+                    [str_files],
+                )
+                con.commit()
+            except BaseException:
+                con.rollback()
+                raise
+            counts[name] = self.count(name)
+        return counts
