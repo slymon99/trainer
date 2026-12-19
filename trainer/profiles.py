@@ -4,6 +4,7 @@
     pixi run profiles new alex                # profiles/alex/.env from .env.example
     pixi run profiles new alex --env FILE     # adopt an existing env file (moved in)
     pixi run profiles migrate simon           # move the pre-profile setup into one
+    pixi run profiles bootstrap [simon]       # seed a profile from environment variables
     pixi run activate alex                    # make alex active (profiles/.active)
     pixi run activate --clear                 # forget it
 
@@ -12,10 +13,14 @@ see trainer/config.py for the full order.
 """
 
 import argparse
+import json
 import os
 import shutil
 import sys
+from collections.abc import Mapping
 from pathlib import Path
+
+from dotenv import dotenv_values
 
 from trainer.config import (
     ACTIVE_FILE,
@@ -103,6 +108,80 @@ def _migrate(name: str) -> int:
     return 0
 
 
+BOOTSTRAP_ENV_KEYS = (
+    "INTERVALS_API_KEY",
+    "INTERVALS_ATHLETE_ID",
+    "STRAVA_CLIENT_ID",
+    "STRAVA_CLIENT_SECRET",
+    "HEVY_API_KEY",
+)
+
+
+def _format_env_value(value: str) -> str:
+    if any(ch in value for ch in (" ", "\t", "\n", "\r", "#", '"', "'")):
+        return json.dumps(value)
+    return value
+
+
+def _bootstrap(
+    name: str = "simon",
+    *,
+    force: bool = False,
+    base: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> int:
+    """Seed a profile's .env and strava_tokens.json from process environment variables."""
+    if not NAME.match(name):
+        raise SystemExit(f"Profile names are lowercase letters, digits, - and _: {name!r}")
+
+    env = os.environ if environ is None else environ
+    found_env = {k: v.strip() for k in BOOTSTRAP_ENV_KEYS if (v := env.get(k, "")).strip()}
+    refresh_token = env.get("STRAVA_REFRESH_TOKEN", "").strip()
+    access_token = env.get("STRAVA_ACCESS_TOKEN", "").strip()
+    expires_raw = env.get("STRAVA_EXPIRES_AT", "").strip()
+
+    if not found_env and not refresh_token and not access_token:
+        print("No trainer credential environment variables found; nothing to bootstrap.")
+        return 0
+
+    profiles_dir = base or PROFILES
+    directory = profiles_dir / name
+    directory.mkdir(parents=True, exist_ok=True)
+
+    if found_env:
+        env_path = directory / ".env"
+        merged: dict[str, str] = {}
+        if env_path.exists() and not force:
+            merged = {k: v for k, v in dotenv_values(env_path).items() if v is not None}
+        merged.update(found_env)
+        lines = [f"{k}={_format_env_value(v)}" for k, v in merged.items()]
+        env_path.write_text("\n".join(lines) + "\n")
+        os.chmod(env_path, 0o600)
+        print(f"Wrote {env_path} ({', '.join(found_env)})")
+
+    if refresh_token or access_token:
+        tokens_path = directory / "strava_tokens.json"
+        if tokens_path.exists() and not force:
+            print(f"Kept existing {tokens_path} (use --force to overwrite)")
+        else:
+            expires_at = int(expires_raw) if expires_raw.isdigit() else 0
+            payload = {
+                "access_token": access_token,
+                "refresh_token": refresh_token,
+                "expires_at": expires_at,
+            }
+            tokens_path.write_text(json.dumps(payload, indent=2) + "\n")
+            os.chmod(tokens_path, 0o600)
+            print(f"Wrote {tokens_path}")
+
+    active_path = profiles_dir / ACTIVE_FILE
+    if not active_path.exists():
+        active_path.write_text(name + "\n")
+        print(f"Active profile: {name}")
+
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = parser.add_subparsers(dest="command")
@@ -115,6 +194,11 @@ def main(argv: list[str] | None = None) -> int:
     new.add_argument("--env", type=Path, help="existing env file to move in")
     migrate = sub.add_parser("migrate", help="move the pre-profile layout into a profile")
     migrate.add_argument("name")
+    bootstrap = sub.add_parser("bootstrap", help="seed a profile from environment variables")
+    bootstrap.add_argument("name", nargs="?", default="simon", help="profile name (default: simon)")
+    bootstrap.add_argument(
+        "--force", action="store_true", help="overwrite existing .env and strava_tokens.json"
+    )
     args = parser.parse_args(argv)
 
     if args.command == "activate":
@@ -123,6 +207,8 @@ def main(argv: list[str] | None = None) -> int:
         return _new(args.name, args.env)
     if args.command == "migrate":
         return _migrate(args.name)
+    if args.command == "bootstrap":
+        return _bootstrap(args.name, force=args.force)
     return _list()
 
 
