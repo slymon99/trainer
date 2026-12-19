@@ -1,12 +1,14 @@
 [workspace]
 channels = ["conda-forge"]
 name = "trainer"
-platforms = ["osx-arm64"]
+platforms = ["osx-arm64", "linux-64"]
 version = "0.1.0"
 
 [tasks]
 # Athlete profiles — `pixi run profiles`, `pixi run profiles new alex`
 profiles = "python -m trainer.profiles"
+# Seed Simon's profile (or another) from process environment variables
+bootstrap-profiles = "python -m trainer.profiles bootstrap"
 # Make an athlete active — `pixi run activate alex` (TRAINER_PROFILE overrides it)
 activate = "python -m trainer.profiles activate"
 # One-time Strava authorization, per profile
