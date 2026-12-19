@@ -113,3 +113,64 @@ def test_claimed_by_detects_shared_account_without_loading_other_envs(base):
 
     assert identity.claimed_by("intervals", "i111", exclude="sabrina", base=base) == ["simon"]
     assert identity.claimed_by("intervals", "i999", exclude="sabrina", base=base) == []
+
+
+def test_bootstrap_writes_env_and_strava_tokens_for_simon(base, capsys):
+    import json
+
+    from trainer.profiles import _bootstrap
+
+    env = {
+        "INTERVALS_API_KEY": "iv-secret",
+        "INTERVALS_ATHLETE_ID": "i999",
+        "STRAVA_CLIENT_ID": "12345",
+        "STRAVA_CLIENT_SECRET": "st-secret",
+        "STRAVA_ACCESS_TOKEN": "acc-tok",
+        "STRAVA_REFRESH_TOKEN": "ref-tok",
+        "HEVY_API_KEY": "hv-secret",
+    }
+    assert _bootstrap(base=base, environ=env) == 0
+
+    out = capsys.readouterr().out
+    for secret in ("iv-secret", "st-secret", "acc-tok", "ref-tok", "hv-secret"):
+        assert secret not in out
+
+    profile = active_profile(base=base)
+    assert profile.name == "simon"
+    assert profile.require("INTERVALS_API_KEY") == "iv-secret"
+    assert profile.get("INTERVALS_ATHLETE_ID", "0") == "i999"
+    assert profile.require("STRAVA_CLIENT_ID") == "12345"
+    assert profile.require("STRAVA_CLIENT_SECRET") == "st-secret"
+    assert profile.require("HEVY_API_KEY") == "hv-secret"
+
+    tokens = json.loads(profile.strava_tokens.read_text())
+    assert tokens == {"access_token": "acc-tok", "refresh_token": "ref-tok", "expires_at": 0}
+
+
+def test_bootstrap_preserves_refreshed_tokens_unless_forced(base):
+    import json
+
+    from trainer.profiles import _bootstrap
+
+    env = {"STRAVA_ACCESS_TOKEN": "old-acc", "STRAVA_REFRESH_TOKEN": "old-ref"}
+    assert _bootstrap(base=base, environ=env) == 0
+
+    tokens_path = base / "simon" / "strava_tokens.json"
+    tokens_path.write_text(json.dumps({"access_token": "new-acc", "refresh_token": "new-ref", "expires_at": 9999999999}))
+
+    assert _bootstrap(base=base, environ=env) == 0
+    assert json.loads(tokens_path.read_text())["access_token"] == "new-acc"
+
+    assert _bootstrap(base=base, force=True, environ=env) == 0
+    assert json.loads(tokens_path.read_text()) == {
+        "access_token": "old-acc",
+        "refresh_token": "old-ref",
+        "expires_at": 0,
+    }
+
+
+def test_bootstrap_is_noop_when_no_env_vars_set(base):
+    from trainer.profiles import _bootstrap
+
+    assert _bootstrap(base=base, environ={}) == 0
+    assert not (base / "simon").exists()

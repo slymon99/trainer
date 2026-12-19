@@ -49,6 +49,24 @@ Name the athlete before every write, and switch with `pixi run activate <name>`
 - Multi-step workout descriptions must run from a **file**, never `python -c "..."`; shell escaping collapses `\n` and silently merges the workout into one step.
 - `pixi run ruff check .` and `pixi run test` before committing.
 
+## Shared session notes (Google Drive)
+
+Remote sessions run in isolated VMs and cannot message each other or share local
+files. Shared session notes and athlete plans live in the Google Drive folder
+`trainer_docs` (folder ID `1SKTs5Se4VcJDzsdlxIZrywIld-bGD51q`):
+
+- **Single-writer per file:** Each long-running session owns one dedicated file
+  in `trainer_docs` and writes only to that file — never edit or overwrite
+  another session's file.
+- **Read-only across sessions:** Any session may list and read every file in
+  `trainer_docs` (`gdrive readonly ls 1SKTs5Se4VcJDzsdlxIZrywIld-bGD51q`, then
+  `gdrive readonly download` for Markdown/text files or `gdocs readonly read`
+  for Google Docs) to stay coordinated.
+- **Claiming a file:** When starting a new session without an assigned note
+  file, list `trainer_docs` first so you don't collide with an existing session's
+  file, then create/update your own file (`gdrive mutate upload` / `gdrive mutate
+  update` or `gdocs`).
+
 ## Docs
 
 - `docs/data-store.md` — the local tables, how to query and sync them
