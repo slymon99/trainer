@@ -1,9 +1,8 @@
 # The local data store
 
-Every API is pulled into normalised parquet under the active athlete's
-`profiles/<name>/data/warehouse/` and queried with DuckDB. Read this before
-writing anything that fetches training data — almost always the data is
-already on disk.
+Every API is pulled into a normalised DuckDB database at the active athlete's
+`profiles/<name>/data/warehouse.duckdb`. Read this before writing anything that
+fetches training data — almost always the data is already on disk.
 
 ## Why it exists
 
@@ -25,8 +24,8 @@ From Python — this is the normal path for a skill:
 ```python
 from trainer.store import Store
 
-store = Store()   # the active profile's warehouse
-store.sql("SELECT date, ctl, atl FROM iv_wellness ORDER BY date DESC LIMIT 14").fetchall()
+with Store(read_only=True) as store:   # the active profile's warehouse
+    store.sql("SELECT date, ctl, atl FROM iv_wellness ORDER BY date DESC LIMIT 14").fetchall()
 ```
 
 `store.sql()` returns a DuckDB relation: `.fetchall()`, `.arrow()`, `.show()`.
@@ -56,21 +55,23 @@ lists them; `trainer/config.py` has the rest.
 ## Layout
 
 ```
-profiles/<name>/data/warehouse/<table>/month=YYYY-MM/data_0.parquet
-profiles/<name>/data/strava/<activity_id>.json          # raw responses, kept as-is
-profiles/<name>/data/strava/streams/<activity_id>.json
+profiles/<name>/data/warehouse.duckdb                      # local DuckDB database (tables + views)
+profiles/<name>/data/strava/<activity_id>.json.gz          # raw responses, gzip-compressed
+profiles/<name>/data/strava/streams/<activity_id>.json.gz
 ```
 
 Paths below are relative to `profiles/<name>/`.
 
-Partitioning by month is for **incremental writes**, not query speed: a sync
-touches one or two months and rewrites only those files. Everything here is
-small enough that queries just scan the lot.
+Tables carry explicit primary keys and transactional upserts (`DELETE` for
+`replace_range` + `INSERT OR REPLACE`). Pass `Store(read_only=True)` from
+notebooks and read-only scripts so multiple readers can query concurrently.
 
-The raw JSON is kept because an activity never changes once uploaded — tables
-can be rebuilt from disk without spending a single request. Deleting
-`data/warehouse/` is always safe; deleting `data/strava/` costs API budget to
-recover.
+The raw JSON cache (`.json.gz`, with transparent fallback for legacy `.json`
+files) is kept because an activity never changes once uploaded — tables can be
+rebuilt from disk without spending a single request. Deleting
+`data/warehouse.duckdb` is always safe; deleting `data/strava/` costs API budget
+to recover. To migrate a legacy Parquet `data/warehouse/` directory, run
+`pixi run trainer migrate-warehouse`.
 
 ## Tables
 
@@ -136,7 +137,7 @@ definitive schema, including which API field each column came from.
 | `strava` | watermark − 7d → today | the list endpoint; one request per 200 rides |
 | `details` | anything `WHERE NOT has_detail` | one request each — this is what the quota bites on |
 | `streams` | opt-in, `--streams N` | one request and ~10k rows per activity |
-| `lifts` | watermark − 30d → today, widened by Hevy's events feed | sessions get edited and deleted in the app after the fact |
+| `lifts` | Hevy's events feed (applied directly) + watermark − 30d → today | sessions edited or deleted in the app land without re-paging old history |
 | `exercises` | once, unless `--refresh` | the catalogue only changes when a custom exercise is added |
 
 The two APIs are budgeted differently on purpose. **intervals.icu is not
@@ -186,14 +187,13 @@ exits (non-zero).
 
 ## Changing the schema
 
-Add the column to the table in `trainer/tables.py`. Older parquet files don't
-have it and don't need rewriting — reads union against the declared schema, so
-it comes back NULL until a sync refills it. The steps that resume from a
-watermark (`wellness`, `activities`) notice files written before the column
-existed and reach back to the oldest of them on the next run — once, since the
-rewrite carries the column. For anything else, re-run with `--since` to backfill
-from the API, or delete `data/warehouse/<table>/` and rebuild from the raw JSON.
+Add the column to the table in `trainer/tables.py`. On the next read-write open,
+`Store` compares `PRAGMA table_info` against `tables.py`, runs `ALTER TABLE ADD
+COLUMN`, and records the table's earliest existing date in `_meta`. The
+watermark-based sync steps (`wellness`, `activities`) read that marker and reach
+back once to populate the new column, after which it clears automatically. For
+anything else, re-run with `--since` or delete `data/warehouse.duckdb` and
+rebuild from the raw cache.
 
-Writes are not atomic per file. If a sync is killed mid-write, that month's
-partition can be left short — re-running fixes it, since the source of truth is
-the API and the raw cache, never the parquet.
+Writes run inside DuckDB transactions (`BEGIN` / `COMMIT` / `ROLLBACK`), so a
+sync killed mid-write rolls back cleanly instead of leaving partial data.

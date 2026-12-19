@@ -22,9 +22,11 @@ environment, so a key exported in the shell can't leak into another athlete's
 session.
 """
 
+import json
 import os
 import re
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -37,12 +39,20 @@ ACTIVE_FILE = ".active"
 NAME = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
 
+class ConfigError(RuntimeError):
+    """Profile resolution or configuration failed."""
+
+
+class NotConfigured(ConfigError):
+    """A credential or token required for a service is not set up on this profile."""
+
+
 @dataclass(frozen=True)
 class Profile:
     name: str
     dir: Path
     source: str = "explicit"
-    _env: dict = field(default_factory=dict, repr=False, compare=False)
+    _env: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
 
     @classmethod
     def load(cls, name: str, source: str = "explicit", base: Path | None = None) -> "Profile":
@@ -50,7 +60,7 @@ class Profile:
         directory = base / name
         if not directory.is_dir():
             known = ", ".join(profile_names(base)) or "none yet"
-            raise SystemExit(
+            raise ConfigError(
                 f"No profile {name!r} under {base}. Known: {known}. "
                 f"Create one with `pixi run profiles new {name}`."
             )
@@ -77,6 +87,10 @@ class Profile:
 
     @property
     def warehouse(self) -> Path:
+        return self.data / "warehouse.duckdb"
+
+    @property
+    def legacy_warehouse(self) -> Path:
         return self.data / "warehouse"
 
     @property
@@ -93,7 +107,7 @@ class Profile:
         """
         value = self._env.get(name, "").strip()
         if not value:
-            raise SystemExit(
+            raise NotConfigured(
                 f"{name} is not set for profile {self.name!r}. "
                 f"Fill it in at {self.env_path} — see README.md."
             )
@@ -121,15 +135,15 @@ def active_profile(name: str | None = None, base: Path | None = None) -> Profile
     """Resolve the profile this process works for, in the order the module doc gives."""
     base = base or PROFILES
     if name:
-        return _announce(Profile.load(name, "--profile", base))
+        return Profile.load(name, "--profile", base)
     if env := os.environ.get(ENV_VAR, "").strip():
-        return _announce(Profile.load(env, ENV_VAR, base))
+        return Profile.load(env, ENV_VAR, base)
     if active := read_active_file(base):
-        return _announce(Profile.load(active, f"{base.name}/{ACTIVE_FILE}", base))
+        return Profile.load(active, f"{base.name}/{ACTIVE_FILE}", base)
 
     names = profile_names(base)
     if len(names) == 1:
-        return _announce(Profile.load(names[0], "only profile", base))
+        return Profile.load(names[0], "only profile", base)
     if not names:
         legacy = (ROOT / ".env").exists() or (ROOT / "data").exists()
         hint = (
@@ -137,20 +151,31 @@ def active_profile(name: str | None = None, base: Path | None = None) -> Profile
             if legacy
             else "Create one with `pixi run profiles new <name>`."
         )
-        raise SystemExit(f"No athlete profiles yet. {hint}")
-    raise SystemExit(
+        raise ConfigError(f"No athlete profiles yet. {hint}")
+    raise ConfigError(
         f"Several profiles ({', '.join(names)}) and none active. "
         f"Run `pixi run activate <name>`, set {ENV_VAR}, or pass --profile."
     )
 
 
-_announced: set[tuple[str, str]] = set()
-
-
-def _announce(profile: Profile) -> Profile:
-    """Say once per process who we're working for — on stderr, so piped output stays clean."""
-    key = (profile.name, profile.source)
-    if key not in _announced:
-        _announced.add(key)
-        print(f"athlete: {profile.name} (from {profile.source})", file=sys.stderr)
+def announce(profile: Profile) -> Profile:
+    """Print the active athlete on stderr so CLI runs are unambiguous and stdout stays clean."""
+    print(f"athlete: {profile.name} (from {profile.source})", file=sys.stderr)
     return profile
+
+
+def write_json_atomic(path: Path, data: object, *, mode: int | None = None) -> None:
+    """Write JSON via a sibling temp file + atomic replace, optionally locking down permissions."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        if mode is not None:
+            os.chmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2)
+            handle.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise

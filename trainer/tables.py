@@ -27,31 +27,49 @@ TSZ = pa.timestamp("s", tz="UTC")
 
 SYNCED_AT = "_synced_at"
 
+DUCKDB_TYPES: dict[pa.DataType, str] = {
+    STR: "VARCHAR",
+    INT: "BIGINT",
+    FLOAT: "DOUBLE",
+    BOOL: "BOOLEAN",
+    DATE: "DATE",
+    TS: "TIMESTAMP",
+    TSZ: "TIMESTAMPTZ",
+}
+
 Column = tuple[str, pa.DataType] | tuple[str, pa.DataType, str]
+
+
+def duckdb_type(dtype: pa.DataType) -> str:
+    try:
+        return DUCKDB_TYPES[dtype]
+    except KeyError:
+        raise TypeError(f"no DuckDB type mapping for {dtype}") from None
 
 
 @dataclass(frozen=True)
 class Table:
-    """One table: its schema, its unique key, and how it partitions on disk."""
+    """One table: its schema, its primary key, and its payload mapping."""
 
     name: str
     columns: list[Column]
     key: tuple[str, ...]
     date_column: str | None = "date"
-    partitioned: bool = True
     derive: Callable[[dict], dict] | None = field(default=None, compare=False)
     doc: str = ""
+    schema: pa.Schema = field(init=False, repr=False, compare=False)
+    column_names: tuple[str, ...] = field(init=False, repr=False, compare=False)
 
-    @property
-    def schema(self) -> pa.Schema:
-        fields = [pa.field(c[0], c[1]) for c in self.columns]
-        return pa.schema([*fields, pa.field(SYNCED_AT, TSZ)])
+    def __post_init__(self) -> None:
+        fields = [pa.field(c[0], c[1]) for c in self.columns] + [pa.field(SYNCED_AT, TSZ)]
+        schema = pa.schema(fields)
+        object.__setattr__(self, "schema", schema)
+        object.__setattr__(self, "column_names", tuple(f.name for f in schema))
 
-    def source_key(self, column: str) -> str:
-        for spec in self.columns:
-            if spec[0] == column:
-                return spec[2] if len(spec) == 3 else spec[0]
-        raise KeyError(f"{self.name} has no column {column}")
+    def create_sql(self) -> str:
+        col_defs = ", ".join(f"{f.name} {duckdb_type(f.type)}" for f in self.schema)
+        pk = ", ".join(self.key)
+        return f"CREATE TABLE IF NOT EXISTS {self.name} ({col_defs}, PRIMARY KEY ({pk}))"
 
     def row(self, payload: dict, synced_at: datetime) -> dict:
         """Flatten one API payload into a row matching this table's schema."""
@@ -99,7 +117,11 @@ def _cast(value, dtype: pa.DataType):
     if value is None or value == "":
         return None
     if dtype == STR:
-        return value if isinstance(value, str) else json.dumps(value, default=str)
+        if isinstance(value, str):
+            return value
+        if isinstance(value, (dict, list)):
+            return json.dumps(value, default=str)
+        return str(value)
     if dtype == DATE:
         if isinstance(value, date) and not isinstance(value, datetime):
             return value
@@ -109,7 +131,18 @@ def _cast(value, dtype: pa.DataType):
     if dtype in (TS, TSZ):
         return _timestamp(value, utc=dtype == TSZ)
     if dtype == BOOL:
-        return bool(value)
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        if isinstance(value, str):
+            low = value.strip().lower()
+            if low in ("true", "1", "yes"):
+                return True
+            if low in ("false", "0", "no"):
+                return False
+            raise ValueError(f"invalid boolean string {value!r}")
+        raise TypeError(f"cannot coerce {type(value).__name__} to bool")
     if dtype == INT:
         return int(round(float(value))) if not isinstance(value, bool) else int(value)
     if dtype == FLOAT:
@@ -117,15 +150,12 @@ def _cast(value, dtype: pa.DataType):
     raise TypeError(f"no cast rule for {dtype}")
 
 
-def _timestamp(value, utc: bool) -> datetime | None:
+def _timestamp(value, utc: bool) -> datetime:
     if isinstance(value, datetime):
         parsed = value
     else:
         text = str(value).replace("Z", "+00:00")
-        try:
-            parsed = datetime.fromisoformat(text)
-        except ValueError:
-            return None
+        parsed = datetime.fromisoformat(text)
     if utc:
         parsed = (
             parsed.replace(tzinfo=timezone.utc)
@@ -269,7 +299,6 @@ IV_ATHLETE = Table(
     ),
     key=("captured_on", "id"),
     date_column="captured_on",
-    partitioned=False,
     columns=[
         ("captured_on", DATE),
         ("id", STR),
@@ -408,6 +437,42 @@ STRAVA_STREAMS = Table(
     ],
 )
 
+
+def streams_arrow(
+    activity_id: str,
+    payload: dict,
+    day: date | None,
+    synced_at: datetime | None = None,
+) -> pa.Table:
+    """Build a columnar Arrow table directly from Strava's column-oriented streams payload.
+
+    Avoids transposing tens of thousands of samples per activity through Python dicts.
+    """
+    offsets = (payload.get("time") or {}).get("data") or []
+    n = len(offsets)
+    if n == 0:
+        return STRAVA_STREAMS.schema.empty_table()
+
+    synced_at = synced_at or datetime.now(timezone.utc).replace(microsecond=0)
+    cols: dict[str, pa.Array] = {
+        "activity_id": pa.array([str(activity_id)] * n, type=STR),
+        "date": pa.array([day] * n, type=DATE),
+        "t": pa.array(offsets, type=INT),
+    }
+    for col in STRAVA_STREAMS.schema:
+        if col.name in cols or col.name == SYNCED_AT:
+            continue
+        series = (payload.get(col.name) or {}).get("data")
+        if not series:
+            cols[col.name] = pa.nulls(n, type=col.type)
+        elif len(series) < n:
+            cols[col.name] = pa.array([*series, *([None] * (n - len(series)))], type=col.type)
+        else:
+            cols[col.name] = pa.array(series[:n], type=col.type)
+    cols[SYNCED_AT] = pa.array([synced_at] * n, type=TSZ)
+    return pa.table(cols, schema=STRAVA_STREAMS.schema)
+
+
 # --- Hevy ------------------------------------------------------------------
 
 
@@ -511,7 +576,6 @@ HEVY_EXERCISE_TEMPLATES = Table(
     ),
     key=("id",),
     date_column=None,
-    partitioned=False,
     columns=[
         ("id", STR),
         ("title", STR),

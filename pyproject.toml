@@ -1,5 +1,13 @@
+[project]
+name = "trainer"
+version = "0.1.0"
+description = "Thin training-data clients, local DuckDB warehouse, and workout tools"
+requires-python = ">=3.13"
+
+[project.scripts]
+trainer = "trainer.cli:main"
+
 [tool.pytest.ini_options]
-# The package isn't installed into the env — pixi manages deps, not this repo —
-# so put the repo root on sys.path for `import trainer`.
+# Allow running pytest without an editable install into the pixi env.
 pythonpath = ["."]
 testpaths = ["tests"]

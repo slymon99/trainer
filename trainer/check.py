@@ -13,15 +13,16 @@ from the recorded one fails instead of overwriting it.
 
 import argparse
 
-from trainer.config import Profile, active_profile
+from trainer.config import ConfigError, NotConfigured, Profile, active_profile, announce
 from trainer.identity import claimed_by, record
+from trainer.strava import format_athlete_name
 
 
 def check_intervals(profile: Profile, reset: bool = False) -> bool:
     from trainer import IntervalsClient
 
-    client = IntervalsClient(profile)
-    me = client.athlete()
+    with IntervalsClient(profile) as client:
+        me = client.athlete()
     record(profile, "intervals", me.get("id"), me.get("name"), reset)
     ftp = me.get("icu_ftp")
     print(f"intervals.icu  OK — {me.get('name')} (id {me.get('id')})")
@@ -36,12 +37,13 @@ def check_intervals(profile: Profile, reset: bool = False) -> bool:
 def check_strava(profile: Profile, reset: bool = False) -> bool:
     from trainer import StravaClient
 
-    client = StravaClient(profile)
-    me = client.athlete()
-    name = f"{me.get('firstname')} {me.get('lastname')}"
+    with StravaClient(profile) as client:
+        me = client.athlete()
+        recent = client.activities(limit=5)
+    name = format_athlete_name(me)
     record(profile, "strava", me.get("id"), name, reset)
     print(f"strava         OK — {name} (id {me.get('id')})")
-    for a in client.activities(limit=5):
+    for a in recent:
         km = a["distance"] / 1000
         mins = a["moving_time"] / 60
         print(f"               {a['start_date_local'][:10]}  {a['type']:<10} {km:5.1f} km  {mins:4.0f} min  {a['name']}")
@@ -52,13 +54,14 @@ def check_strava(profile: Profile, reset: bool = False) -> bool:
 def check_hevy(profile: Profile, reset: bool = False) -> bool:
     from trainer import HevyClient
 
-    client = HevyClient(profile)
-    me = client.user()
+    with HevyClient(profile) as client:
+        me = client.user()
+        count = client.workout_count()
+        recent = client.workouts(limit=3)
     record(profile, "hevy", me.get("id"), me.get("name"), reset)
-    count = client.workout_count()
     print(f"hevy           OK — {me.get('name')} (id {me.get('id')})")
     print(f"               {count} workouts logged")
-    for w in client.workouts(limit=3):
+    for w in recent:
         sets = sum(len(e.get("sets") or []) for e in w.get("exercises") or [])
         print(f"               {w['start_time'][:10]}  {w['title'][:30]:<30} {sets:3} sets")
     _warn_shared(profile, "hevy", me.get("id"))
@@ -66,14 +69,14 @@ def check_hevy(profile: Profile, reset: bool = False) -> bool:
 
 
 def _warn_shared(profile: Profile, service: str, account_id) -> None:
-    if others := claimed_by(service, account_id, exclude=profile.name):
+    if others := claimed_by(service, account_id, exclude=profile.name, base=profile.dir.parent):
         print(f"               WARNING: the same {service} account is recorded for {', '.join(others)}")
 
 
 CHECKS = {"intervals": check_intervals, "strava": check_strava, "hevy": check_hevy}
 
 
-def main(argv: list[str] | None = None):
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument(
         "services", nargs="*", metavar="SERVICE", help=f"any of {', '.join(CHECKS)} (default: all)"
@@ -85,13 +88,16 @@ def main(argv: list[str] | None = None):
     args = parser.parse_args(argv)
     if unknown := set(args.services) - set(CHECKS):
         parser.error(f"unknown check(s) {', '.join(sorted(unknown))} — pick from {', '.join(CHECKS)}")
-    profile = active_profile(args.profile)
+    try:
+        profile = announce(active_profile(args.profile))
+    except ConfigError as exc:
+        raise SystemExit(str(exc)) from exc
 
     failed = False
     for name in args.services or list(CHECKS):
         try:
             CHECKS[name](profile, args.reset_identity)
-        except SystemExit as e:  # missing credentials — expected, keep going
+        except NotConfigured as e:  # missing credentials — expected, keep going
             print(f"{name:<14} skipped — {e}")
         except Exception as e:
             failed = True
@@ -99,8 +105,9 @@ def main(argv: list[str] | None = None):
 
     if failed:
         print(f"\nCredentials live in {profile.env_path} — see README.md")
-        raise SystemExit(1)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

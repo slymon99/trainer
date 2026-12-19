@@ -5,6 +5,8 @@ platforms = ["osx-arm64"]
 version = "0.1.0"
 
 [tasks]
+# Unified CLI — `pixi run trainer <command>`
+trainer = "python -m trainer.cli"
 # Athlete profiles — `pixi run profiles`, `pixi run profiles new alex`
 profiles = "python -m trainer.profiles"
 # Make an athlete active — `pixi run activate alex` (TRAINER_PROFILE overrides it)

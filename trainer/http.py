@@ -2,13 +2,16 @@
 
 A sync that walks months of history makes hundreds of calls, so the difference
 between a run that resumes cleanly and one that dies half-written lives here.
-Retries and backoff are urllib3's; this module only adds the two things it
-doesn't do — a default timeout, and error messages that keep the response body.
+Retries and backoff are urllib3's; this module adds default timeouts, rich
+HTTPError messages, and the shared ApiClient base class.
 """
 
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
+
+from trainer.config import Profile, active_profile
+from trainer.identity import confirm
 
 # (connect, read). Without these a hung socket blocks the whole sync forever.
 TIMEOUT = (10, 60)
@@ -76,3 +79,49 @@ def check(resp: requests.Response) -> requests.Response:
         f"{resp.status_code} {resp.reason} for {resp.url}\n{resp.text[:500]}",
         response=resp,
     )
+
+
+class ApiClient:
+    """Shared base for JSON API clients: profile, session, write guard, lifecycle."""
+
+    base_url: str = ""
+    service: str = ""
+
+    def __init__(self, profile: Profile | None = None):
+        self.profile = profile or active_profile()
+        self.session = make_session()
+        self._confirmed = False
+
+    def close(self) -> None:
+        self.session.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def _identity(self) -> tuple[object, str | None]:
+        raise NotImplementedError
+
+    def _confirm_athlete(self) -> None:
+        """Once per client, before the first write: is this key still who we think?"""
+        if not self._confirmed:
+            account_id, name = self._identity()
+            confirm(self.profile, self.service, account_id, name)
+            self._confirmed = True
+
+    def _request(self, method: str, path: str, *, write: bool = False, **kwargs):
+        if write:
+            self._confirm_athlete()
+        resp = self.session.request(method, f"{self.base_url}{path}", **kwargs)
+        return check(resp).json()
+
+    def _get(self, path: str, **params):
+        return self._request("GET", path, params=params or None)
+
+    def _post(self, path: str, json_body, **params):
+        return self._request("POST", path, write=True, json=json_body, params=params or None)
+
+    def _put(self, path: str, json_body, **params):
+        return self._request("PUT", path, write=True, json=json_body, params=params or None)

@@ -23,11 +23,11 @@ from trainer.config import (
     NAME,
     PROFILES,
     ROOT,
-    Profile,
+    ConfigError,
     active_profile,
     profile_names,
 )
-from trainer.identity import recorded
+from trainer.identity import recorded_for
 
 
 def _list() -> int:
@@ -37,11 +37,11 @@ def _list() -> int:
         return 0
     try:
         current = active_profile().name
-    except SystemExit as exc:
+    except ConfigError as exc:
         current = None
         print(exc, file=sys.stderr)
     for name in names:
-        held = recorded(Profile.load(name))
+        held = recorded_for(name)
         who = ", ".join(f"{svc} {v['name']}" for svc, v in held.items()) or "no identity — run check"
         print(f"{'*' if name == current else ' '} {name:<14} {who}")
     return 0

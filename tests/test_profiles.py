@@ -3,7 +3,14 @@
 import pytest
 
 from trainer import config, identity
-from trainer.config import ACTIVE_FILE, ENV_VAR, Profile, active_profile
+from trainer.config import (
+    ACTIVE_FILE,
+    ENV_VAR,
+    ConfigError,
+    NotConfigured,
+    Profile,
+    active_profile,
+)
 
 
 @pytest.fixture
@@ -18,15 +25,17 @@ def make(base, name, env="INTERVALS_API_KEY=key-" + "{name}\n"):
     (base / name / ".env").write_text(env.format(name=name))
 
 
-def test_only_profile_is_used_without_being_asked(base):
+def test_only_profile_is_used_without_being_asked(base, capsys):
     make(base, "simon")
     assert active_profile().name == "simon"
+    # Resolving a profile is pure — no stderr side effects.
+    assert capsys.readouterr().err == ""
 
 
 def test_several_profiles_and_none_chosen_refuses(base):
     make(base, "simon")
     make(base, "sabrina")
-    with pytest.raises(SystemExit, match="none active"):
+    with pytest.raises(ConfigError, match="none active"):
         active_profile()
 
 
@@ -45,7 +54,7 @@ def test_precedence_flag_then_env_then_file(base, monkeypatch):
 def test_unknown_profile_is_an_error_not_a_fallback(base, monkeypatch):
     make(base, "simon")
     monkeypatch.setenv(ENV_VAR, "simno")
-    with pytest.raises(SystemExit, match="No profile 'simno'"):
+    with pytest.raises(ConfigError, match="No profile 'simno'"):
         active_profile()
 
 
@@ -53,7 +62,7 @@ def test_credentials_come_from_the_profile_not_the_shell(base, monkeypatch):
     make(base, "sabrina", env="")
     monkeypatch.setenv("INTERVALS_API_KEY", "simons-key")
     profile = Profile.load("sabrina", base=base)
-    with pytest.raises(SystemExit, match="not set for profile 'sabrina'"):
+    with pytest.raises(NotConfigured, match="not set for profile 'sabrina'"):
         profile.require("INTERVALS_API_KEY")
 
 
@@ -62,6 +71,7 @@ def test_profiles_get_separate_data_dirs(base):
     make(base, "sabrina")
     a, b = Profile.load("simon", base=base), Profile.load("sabrina", base=base)
     assert a.warehouse != b.warehouse and a.raw != b.raw
+    assert a.warehouse.suffix == ".duckdb"
     assert a.require("INTERVALS_API_KEY") == "key-simon"
 
 
@@ -93,3 +103,13 @@ def test_check_cannot_quietly_replace_a_recorded_account(base):
 
     identity.record(profile, "intervals", "i111", "Simon", reset=True)
     identity.confirm(profile, "intervals", "i111", "Simon")
+
+
+def test_claimed_by_detects_shared_account_without_loading_other_envs(base):
+    make(base, "simon")
+    make(base, "sabrina")
+    identity.record(Profile.load("simon", base=base), "intervals", "i111", "Simon")
+    identity.record(Profile.load("sabrina", base=base), "intervals", "i111", "Simon")
+
+    assert identity.claimed_by("intervals", "i111", exclude="sabrina", base=base) == ["simon"]
+    assert identity.claimed_by("intervals", "i999", exclude="sabrina", base=base) == []

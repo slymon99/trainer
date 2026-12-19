@@ -10,13 +10,31 @@ Docs: https://developers.strava.com/docs/reference/
 import json
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import requests
 
-from trainer.config import Profile, active_profile
-from trainer.http import check, make_session
+from trainer.config import NotConfigured, Profile, write_json_atomic
+from trainer.http import ApiClient, check
 
 BASE_URL = "https://www.strava.com/api/v3"
+
+
+def format_athlete_name(athlete: dict) -> str | None:
+    """Join firstname/lastname without producing 'None None' when fields are absent."""
+    parts = [p for p in (athlete.get("firstname"), athlete.get("lastname")) if p]
+    return " ".join(parts) or None
+
+
+def save_tokens(path: Path, payload: dict) -> dict:
+    """Persist OAuth tokens atomically with owner-only permissions (0600)."""
+    tokens = {
+        "access_token": payload["access_token"],
+        "refresh_token": payload["refresh_token"],
+        "expires_at": payload["expires_at"],
+    }
+    write_json_atomic(path, tokens, mode=0o600)
+    return tokens
 
 
 @dataclass
@@ -24,7 +42,7 @@ class Budget:
     """What's left of Strava's quota, as of the last response.
 
     Strava allows 100 requests per 15 minutes and 1000 per day, and reports
-    usage on every response. Reading it lets a sync stop one short of the wall
+    usage on every response. Reading it lets a sync stop short of the wall
     and resume later instead of failing mid-write.
     """
 
@@ -41,19 +59,21 @@ class Budget:
         return max(0, min(self.limit - self.used, self.daily_limit - self.daily_used))
 
 
-class StravaClient:
+class StravaClient(ApiClient):
+    base_url = BASE_URL
+    service = "strava"
+
     def __init__(self, profile: Profile | None = None):
-        self.profile = profile or active_profile()
+        super().__init__(profile)
         self.client_id = self.profile.require("STRAVA_CLIENT_ID")
         self.client_secret = self.profile.require("STRAVA_CLIENT_SECRET")
         self.tokens_path = self.profile.strava_tokens
         if not self.tokens_path.exists():
-            raise SystemExit(
+            raise NotConfigured(
                 f"Profile {self.profile.name!r} isn't authorized with Strava yet — "
                 f"no {self.tokens_path}. Run `pixi run strava-auth` first."
             )
         self.tokens = json.loads(self.tokens_path.read_text())
-        self.session = make_session()
         self.budget = Budget()
 
     def _access_token(self) -> str:
@@ -70,30 +90,23 @@ class StravaClient:
                 "grant_type": "refresh_token",
             },
         )
-        payload = check(resp).json()
-        self.tokens = {
-            "access_token": payload["access_token"],
-            "refresh_token": payload["refresh_token"],
-            "expires_at": payload["expires_at"],
-        }
-        self.tokens_path.write_text(json.dumps(self.tokens, indent=2))
+        self.tokens = save_tokens(self.tokens_path, check(resp).json())
         return self.tokens["access_token"]
 
-    def _get(self, path: str, **params):
-        resp = self.session.get(
-            f"{BASE_URL}{path}",
-            params=params,
-            headers={"Authorization": f"Bearer {self._access_token()}"},
-        )
+    def _request(self, method: str, path: str, *, write: bool = False, **kwargs):
+        headers = {**(kwargs.pop("headers", None) or {}), "Authorization": f"Bearer {self._access_token()}"}
+        resp = self.session.request(method, f"{self.base_url}{path}", headers=headers, **kwargs)
         self._note_budget(resp)
         return check(resp).json()
 
     def _note_budget(self, resp: requests.Response) -> None:
-        """Record quota usage from the response headers.
+        """Record quota usage from this response's headers.
 
-        Strava reports both the overall and the read-only allowance; the
-        stricter of the two is what actually stops you, so track that.
+        Strava reports both overall and read-only allowances; take the stricter
+        of the two on *this* response so a 15-minute window rollover resets the
+        tracked remaining quota back up.
         """
+        candidates: list[Budget] = []
         for limit_header, usage_header in (
             ("X-RateLimit-Limit", "X-RateLimit-Usage"),
             ("X-ReadRateLimit-Limit", "X-ReadRateLimit-Usage"),
@@ -106,9 +119,9 @@ class StravaClient:
                 used, daily_used = (int(v) for v in usages.split(","))
             except ValueError:
                 continue
-            seen = Budget(used, limit, daily_used, daily_limit)
-            if not self.budget.limit or seen.remaining < self.budget.remaining:
-                self.budget = seen
+            candidates.append(Budget(used, limit, daily_used, daily_limit))
+        if candidates:
+            self.budget = min(candidates, key=lambda b: b.remaining)
 
     def athlete(self):
         return self._get("/athlete")
@@ -125,6 +138,8 @@ class StravaClient:
         needed; `limit=None` means every activity in the range, however many
         pages that takes.
         """
+        if limit == 0:
+            return []
         out: list[dict] = []
         page = 1
         while True:
@@ -133,7 +148,8 @@ class StravaClient:
                 "/athlete/activities",
                 page=page,
                 per_page=per_page,
-                **{k: v for k, v in (("after", after), ("before", before)) if v is not None},
+                after=after,
+                before=before,
             )
             out.extend(batch)
             # A short page is the last page — Strava has no "more" flag.
@@ -144,12 +160,11 @@ class StravaClient:
             page += 1
         return out if limit is None else out[:limit]
 
-    def activity(self, activity_id: int, include_all_efforts: bool = False):
-        """Full detail for one activity — more fields than the list endpoint,
-        including per-lap splits and segment efforts."""
+    def activity(self, activity_id: int | str, include_all_efforts: bool = False):
+        """Full detail for one activity — including per-lap splits and segment efforts."""
         return self._get(f"/activities/{activity_id}", include_all_efforts=include_all_efforts)
 
-    def activity_streams(self, activity_id: int, keys: list[str] | None = None):
+    def activity_streams(self, activity_id: int | str, keys: list[str] | None = None):
         """Time-series data: watts, heartrate, velocity_smooth, altitude, latlng, ..."""
         keys = keys or ["time", "heartrate", "watts", "velocity_smooth", "altitude"]
         return self._get(

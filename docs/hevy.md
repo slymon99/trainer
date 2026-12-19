@@ -145,24 +145,12 @@ ORDER BY date DESC;
 
 | Step | Window | Why |
 |---|---|---|
-| `lifts` | watermark − 30d → today, widened by the events feed | sessions get edited and deleted after the fact |
+| `lifts` | Hevy's events feed (applied directly) + watermark − 30d → today | edits and deletions apply in place without re-paging old history |
 | `exercises` | once, unless `--refresh` | the catalogue only changes when a custom exercise is added |
 
-`lifts` re-reads its window whole and writes with a **replace range**, so a
-session deleted in the app disappears from `hevy_workouts` and `hevy_sets`
-together.
-
-That alone only covers the last 30 days. `GET /v1/workouts/events?since=` is
-what covers the rest: it reports updates *and deletions* since a timestamp, and
-the sync uses it to widen the replace range far enough back to reach whatever
-changed. The list endpoint can only ever show you what still exists — the
-events feed is the one place a deletion is reported at all.
-
-For a deletion the feed gives only an id, so the session's date is looked up in
-the warehouse. A deleted session that was never synced locally is therefore
-invisible, which is correct: there's nothing to remove.
-
-The `since` watermark is `max(_synced_at)`, read with `epoch()`. Reading it as a
-timestamp makes DuckDB reach for `pytz`, and rendering it with `strftime`
-converts to local time while still stamping a `Z` on it — a silent four-hour
-shift.
+`lifts` first consumes `GET /v1/workouts/events?since=` using the UTC cursor
+stored in `_meta` (`hevy_events_cursor`). Deleted workout IDs are removed
+directly from `hevy_workouts` and `hevy_sets`, and updated workouts replace
+their workout row and sets in place — even for sessions months in the past,
+without re-paging unchanged history. It then refreshes the rolling 30-day
+lookback window with a `replace_range` to pick up new sessions.
