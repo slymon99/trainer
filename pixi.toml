@@ -9,7 +9,7 @@ version = "0.1.0"
 trainer = "python -m trainer.cli"
 # Athlete profiles — `pixi run profiles`, `pixi run profiles new alex`
 profiles = "python -m trainer.profiles"
-# Seed Simon's profile (or another) from process environment variables
+# Seed athlete profiles from unprefixed and <PROFILE>_* environment variables
 bootstrap-profiles = "python -m trainer.profiles bootstrap"
 # Make an athlete active — `pixi run activate alex` (TRAINER_PROFILE overrides it)
 activate = "python -m trainer.profiles activate"

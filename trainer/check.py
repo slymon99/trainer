@@ -3,6 +3,7 @@
     pixi run check                      # every service, active profile
     pixi run check intervals            # just one
     pixi run check --profile alex       # another athlete
+    pixi run check --all                # every profile under profiles/
     pixi run check --reset-identity     # the account behind a key changed on purpose
 
 A passing check records who each service says the keys belong to in
@@ -13,7 +14,14 @@ from the recorded one fails instead of overwriting it.
 
 import argparse
 
-from trainer.config import ConfigError, NotConfigured, Profile, active_profile, announce
+from trainer.config import (
+    ConfigError,
+    NotConfigured,
+    Profile,
+    active_profile,
+    announce,
+    profile_names,
+)
 from trainer.identity import claimed_by, record
 from trainer.strava import format_athlete_name
 
@@ -76,37 +84,57 @@ def _warn_shared(profile: Profile, service: str, account_id) -> None:
 CHECKS = {"intervals": check_intervals, "strava": check_strava, "hevy": check_hevy}
 
 
+def _check_profile(profile: Profile, services: list[str], reset_identity: bool) -> bool:
+    failed = False
+    for name in services:
+        try:
+            CHECKS[name](profile, reset_identity)
+        except NotConfigured as e:  # missing credentials — expected, keep going
+            print(f"{name:<14} skipped — {e}")
+        except Exception as e:
+            failed = True
+            print(f"{name:<14} FAILED — {type(e).__name__}: {e}")
+    if failed:
+        print(f"\nCredentials live in {profile.env_path} — see README.md")
+    return failed
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument(
         "services", nargs="*", metavar="SERVICE", help=f"any of {', '.join(CHECKS)} (default: all)"
     )
-    parser.add_argument("--profile", help="athlete profile (default: the active one)")
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--profile", help="athlete profile (default: the active one)")
+    target.add_argument("--all", action="store_true", help="check every profile under profiles/")
     parser.add_argument(
         "--reset-identity", action="store_true", help="replace a different recorded account"
     )
     args = parser.parse_args(argv)
     if unknown := set(args.services) - set(CHECKS):
         parser.error(f"unknown check(s) {', '.join(sorted(unknown))} — pick from {', '.join(CHECKS)}")
-    try:
-        profile = announce(active_profile(args.profile))
-    except ConfigError as exc:
-        raise SystemExit(str(exc)) from exc
 
-    failed = False
-    for name in args.services or list(CHECKS):
+    if args.all:
+        names = profile_names()
+        if not names:
+            print("No athlete profiles yet — nothing to check.")
+            return 0
+        profiles = [Profile.load(n, "--all") for n in names]
+    else:
         try:
-            CHECKS[name](profile, args.reset_identity)
-        except NotConfigured as e:  # missing credentials — expected, keep going
-            print(f"{name:<14} skipped — {e}")
-        except Exception as e:
-            failed = True
-            print(f"{name:<14} FAILED — {type(e).__name__}: {e}")
+            profiles = [active_profile(args.profile)]
+        except ConfigError as exc:
+            raise SystemExit(str(exc)) from exc
 
-    if failed:
-        print(f"\nCredentials live in {profile.env_path} — see README.md")
-        return 1
-    return 0
+    services = args.services or list(CHECKS)
+    any_failed = False
+    for index, profile in enumerate(profiles):
+        if index:
+            print()
+        announce(profile)
+        any_failed |= _check_profile(profile, services, args.reset_identity)
+
+    return 1 if any_failed else 0
 
 
 if __name__ == "__main__":

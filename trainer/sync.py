@@ -4,6 +4,7 @@
     pixi run sync --since 2025-09-01   # backfill further back
     pixi run sync --streams 5          # also pull per-second data for 5 rides
     pixi run sync --profile alex       # another athlete than the active one
+    pixi run sync --all                # every profile under profiles/
 
 Safe to re-run: every step works out what it already holds and asks only for
 what's missing. Strava's 100-requests-per-15-minutes is the binding constraint,
@@ -23,7 +24,14 @@ from pathlib import Path
 import pyarrow as pa
 import requests
 
-from trainer.config import ConfigError, NotConfigured, Profile, active_profile, announce
+from trainer.config import (
+    ConfigError,
+    NotConfigured,
+    Profile,
+    active_profile,
+    announce,
+    profile_names,
+)
 from trainer.hevy import HevyClient
 from trainer.http import RateLimitExceeded
 from trainer.intervals import IntervalsClient
@@ -509,41 +517,7 @@ def print_summary(store: Store, *, show_header: bool = False) -> None:
             print(f"  {name:<20} {rows:>9,} rows   {span}")
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument(
-        "--since",
-        type=date.fromisoformat,
-        help="backfill from this date instead of resuming from what's stored",
-    )
-    parser.add_argument(
-        "--tables",
-        default=",".join(STEPS),
-        help=f"comma-separated subset of: {', '.join(STEPS)}",
-    )
-    parser.add_argument(
-        "--details", type=int, default=50, help="max Strava activity detail fetches (default 50)"
-    )
-    parser.add_argument(
-        "--streams", type=int, default=0, help="max Strava stream fetches (default 0 — opt in)"
-    )
-    parser.add_argument(
-        "--refresh", action="store_true", help="re-fetch activity detail already stored"
-    )
-    parser.add_argument("--today", type=date.fromisoformat, default=date.today())
-    parser.add_argument("--profile", help="athlete profile (default: the active one)")
-    args = parser.parse_args(argv)
-
-    steps = [s.strip() for s in args.tables.split(",") if s.strip()]
-    unknown = set(steps) - set(STEPS)
-    if unknown:
-        parser.error(f"unknown step(s): {', '.join(sorted(unknown))}. Known: {', '.join(STEPS)}")
-
-    try:
-        profile = announce(active_profile(args.profile))
-    except ConfigError as exc:
-        raise SystemExit(str(exc)) from exc
-
+def _sync_profile(profile: Profile, steps: list[str], args: argparse.Namespace) -> bool:
     stopped_early = False
     with Store(profile.warehouse) as store, Sync(
         store, today=args.today, since=args.since, profile=profile
@@ -578,6 +552,62 @@ def main(argv: list[str] | None = None) -> int:
             print(f"\n  strava budget: {sync.st.budget.remaining} requests left in this window")
         for note in sync.pending:
             print(f"  pending: {note} — re-run to continue")
+
+    return stopped_early
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument(
+        "--since",
+        type=date.fromisoformat,
+        help="backfill from this date instead of resuming from what's stored",
+    )
+    parser.add_argument(
+        "--tables",
+        default=",".join(STEPS),
+        help=f"comma-separated subset of: {', '.join(STEPS)}",
+    )
+    parser.add_argument(
+        "--details", type=int, default=50, help="max Strava activity detail fetches (default 50)"
+    )
+    parser.add_argument(
+        "--streams", type=int, default=0, help="max Strava stream fetches (default 0 — opt in)"
+    )
+    parser.add_argument(
+        "--refresh", action="store_true", help="re-fetch activity detail already stored"
+    )
+    parser.add_argument("--today", type=date.fromisoformat, default=date.today())
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--profile", help="athlete profile (default: the active one)")
+    target.add_argument("--all", action="store_true", help="sync every profile under profiles/")
+    args = parser.parse_args(argv)
+
+    steps = [s.strip() for s in args.tables.split(",") if s.strip()]
+    unknown = set(steps) - set(STEPS)
+    if unknown:
+        parser.error(f"unknown step(s): {', '.join(sorted(unknown))}. Known: {', '.join(STEPS)}")
+
+    if args.all:
+        names = profile_names()
+        if not names:
+            raise SystemExit(
+                "No athlete profiles yet. Create one with `pixi run profiles new <name>` "
+                "or `pixi run bootstrap-profiles`."
+            )
+        profiles = [Profile.load(n, "--all") for n in names]
+    else:
+        try:
+            profiles = [active_profile(args.profile)]
+        except ConfigError as exc:
+            raise SystemExit(str(exc)) from exc
+
+    stopped_early = False
+    for index, profile in enumerate(profiles):
+        if index:
+            print()
+        announce(profile)
+        stopped_early |= _sync_profile(profile, steps, args)
 
     return 1 if stopped_early else 0
 
