@@ -160,7 +160,8 @@ def active_profile(name: str | None = None, base: Path | None = None) -> Profile
 
 def announce(profile: Profile) -> Profile:
     """Print the active athlete on stderr so CLI runs are unambiguous and stdout stays clean."""
-    print(f"athlete: {profile.name} (from {profile.source})", file=sys.stderr)
+    sys.stdout.flush()
+    print(f"athlete: {profile.name} (from {profile.source})", file=sys.stderr, flush=True)
     return profile
 
 

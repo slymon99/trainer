@@ -33,9 +33,12 @@ changes if it's wrong.
 
 **Know which athlete you're acting for.** Each athlete is a profile under
 `profiles/<name>/` with their own keys and warehouse. Commands act on the
-active profile (`--profile`, then `TRAINER_PROFILE`, then `pixi run activate`).
-Name the athlete before every write, and switch with `pixi run activate <name>`
-— exporting `TRAINER_PROFILE` from a Bash call doesn't outlive that call.
+active profile (`--profile`, then `TRAINER_PROFILE`, then `pixi run activate`),
+or every profile when `--all` is passed to `check` / `sync`. Seed profiles from
+unprefixed (default `simon`) and `<PROFILE>_*` environment variables with
+`pixi run bootstrap-profiles`. Name the athlete before every write, and switch
+with `pixi run activate <name>` — exporting `TRAINER_PROFILE` from a Bash call
+doesn't outlive that call.
 
 ## Working here
 

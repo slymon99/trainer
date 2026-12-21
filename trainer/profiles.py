@@ -4,19 +4,27 @@
     pixi run profiles new alex                # profiles/alex/.env from .env.example
     pixi run profiles new alex --env FILE     # adopt an existing env file (moved in)
     pixi run profiles migrate simon           # move the pre-profile setup into one
-    pixi run profiles bootstrap [simon]       # seed a profile from environment variables
+    pixi run profiles bootstrap [name]        # seed profile(s) from environment variables
     pixi run activate alex                    # make alex active (profiles/.active)
     pixi run activate --clear                 # forget it
 
 `TRAINER_PROFILE` overrides `profiles/.active`, and `--profile` overrides both —
 see trainer/config.py for the full order.
+
+Environment-variable bootstrapping reads unprefixed keys (`INTERVALS_API_KEY`,
+`INTERVALS_ATHLETE_ID`, `STRAVA_*`, `HEVY_API_KEY`) for the default profile
+(`simon`, or `TRAINER_DEFAULT_PROFILE`), plus `<PROFILE>_<KEY>` for any other
+athlete (for example `DAD_INTERVALS_API_KEY` and `DAD_INTERVALS_ATHLETE_ID`
+seed `profiles/dad/`).
 """
 
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
+import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -31,6 +39,7 @@ from trainer.config import (
     ConfigError,
     active_profile,
     profile_names,
+    write_json_atomic,
 )
 from trainer.identity import recorded_for
 
@@ -108,6 +117,10 @@ def _migrate(name: str) -> int:
     return 0
 
 
+DEFAULT_BOOTSTRAP_PROFILE = "simon"
+DEFAULT_PROFILE_ENV_VAR = "TRAINER_DEFAULT_PROFILE"
+_ENV_PREFIX = re.compile(r"^[A-Z0-9](?:[A-Z0-9_]*[A-Z0-9])?$")
+
 BOOTSTRAP_ENV_KEYS = (
     "INTERVALS_API_KEY",
     "INTERVALS_ATHLETE_ID",
@@ -115,6 +128,12 @@ BOOTSTRAP_ENV_KEYS = (
     "STRAVA_CLIENT_SECRET",
     "HEVY_API_KEY",
 )
+BOOTSTRAP_TOKEN_KEYS = (
+    "STRAVA_ACCESS_TOKEN",
+    "STRAVA_REFRESH_TOKEN",
+    "STRAVA_EXPIRES_AT",
+)
+_ALL_BOOTSTRAP_KEYS = BOOTSTRAP_ENV_KEYS + BOOTSTRAP_TOKEN_KEYS
 
 
 def _format_env_value(value: str) -> str:
@@ -123,28 +142,70 @@ def _format_env_value(value: str) -> str:
     return value
 
 
-def _bootstrap(
-    name: str = "simon",
-    *,
-    force: bool = False,
-    base: Path | None = None,
-    environ: Mapping[str, str] | None = None,
-) -> int:
-    """Seed a profile's .env and strava_tokens.json from process environment variables."""
-    if not NAME.match(name):
-        raise SystemExit(f"Profile names are lowercase letters, digits, - and _: {name!r}")
+def _write_text_atomic(path: Path, content: str, *, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        os.chmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
-    env = os.environ if environ is None else environ
-    found_env = {k: v.strip() for k in BOOTSTRAP_ENV_KEYS if (v := env.get(k, "")).strip()}
-    refresh_token = env.get("STRAVA_REFRESH_TOKEN", "").strip()
-    access_token = env.get("STRAVA_ACCESS_TOKEN", "").strip()
-    expires_raw = env.get("STRAVA_EXPIRES_AT", "").strip()
 
-    if not found_env and not refresh_token and not access_token:
-        print("No trainer credential environment variables found; nothing to bootstrap.")
-        return 0
+def _discover_bootstrap_env(
+    env: Mapping[str, str], default_name: str = DEFAULT_BOOTSTRAP_PROFILE
+) -> dict[str, dict[str, str]]:
+    """Group credential environment variables by profile name.
 
-    profiles_dir = base or PROFILES
+    Unprefixed keys (`INTERVALS_API_KEY`, ...) belong to `default_name`.
+    Prefixed keys (`<PROFILE>_INTERVALS_API_KEY`, ...) belong to `<profile>`
+    (lowercased) and override unprefixed keys when both target `default_name`.
+    """
+    unprefixed: dict[str, str] = {}
+    prefixed: dict[str, dict[str, str]] = {}
+
+    for raw_key, raw_val in env.items():
+        value = raw_val.strip()
+        if not value:
+            continue
+        if raw_key in _ALL_BOOTSTRAP_KEYS:
+            unprefixed[raw_key] = value
+            continue
+        for key in _ALL_BOOTSTRAP_KEYS:
+            suffix = f"_{key}"
+            if raw_key.endswith(suffix):
+                prefix = raw_key[: -len(suffix)]
+                if _ENV_PREFIX.match(prefix):
+                    prefixed.setdefault(prefix.lower(), {})[key] = value
+                break
+
+    merged: dict[str, dict[str, str]] = {}
+    if unprefixed:
+        merged[default_name] = dict(unprefixed)
+    for profile_name, values in prefixed.items():
+        merged.setdefault(profile_name, {}).update(values)
+
+    return {
+        profile_name: values
+        for profile_name, values in sorted(merged.items())
+        if any(k in values for k in BOOTSTRAP_ENV_KEYS)
+        or "STRAVA_ACCESS_TOKEN" in values
+        or "STRAVA_REFRESH_TOKEN" in values
+    }
+
+
+def _bootstrap_profile(
+    profiles_dir: Path, name: str, values: Mapping[str, str], *, force: bool
+) -> None:
+    found_env = {k: values[k] for k in BOOTSTRAP_ENV_KEYS if k in values}
+    refresh_token = values.get("STRAVA_REFRESH_TOKEN", "")
+    access_token = values.get("STRAVA_ACCESS_TOKEN", "")
+    expires_raw = values.get("STRAVA_EXPIRES_AT", "")
+
     directory = profiles_dir / name
     directory.mkdir(parents=True, exist_ok=True)
 
@@ -155,8 +216,7 @@ def _bootstrap(
             merged = {k: v for k, v in dotenv_values(env_path).items() if v is not None}
         merged.update(found_env)
         lines = [f"{k}={_format_env_value(v)}" for k, v in merged.items()]
-        env_path.write_text("\n".join(lines) + "\n")
-        os.chmod(env_path, 0o600)
+        _write_text_atomic(env_path, "\n".join(lines) + "\n", mode=0o600)
         print(f"Wrote {env_path} ({', '.join(found_env)})")
 
     if refresh_token or access_token:
@@ -170,14 +230,67 @@ def _bootstrap(
                 "refresh_token": refresh_token,
                 "expires_at": expires_at,
             }
-            tokens_path.write_text(json.dumps(payload, indent=2) + "\n")
-            os.chmod(tokens_path, 0o600)
+            write_json_atomic(tokens_path, payload, mode=0o600)
             print(f"Wrote {tokens_path}")
 
+
+def _bootstrap(
+    name: str | None = None,
+    *,
+    force: bool = False,
+    default_profile: str | None = None,
+    base: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> int:
+    """Seed one or all profiles' .env and strava_tokens.json from process environment variables."""
+    env = os.environ if environ is None else environ
+    resolved_default = (
+        default_profile
+        if default_profile is not None
+        else env.get(DEFAULT_PROFILE_ENV_VAR, "")
+    ).strip() or DEFAULT_BOOTSTRAP_PROFILE
+
+    if not NAME.match(resolved_default):
+        raise SystemExit(
+            f"Profile names are lowercase letters, digits, - and _: {resolved_default!r}"
+        )
+    if name is not None and not NAME.match(name):
+        raise SystemExit(f"Profile names are lowercase letters, digits, - and _: {name!r}")
+
+    discovered = _discover_bootstrap_env(env, default_name=resolved_default)
+    if name is not None:
+        if name not in discovered:
+            prefix = name.upper()
+            hint = (
+                f"unprefixed or {prefix}_* credential environment variables"
+                if name == resolved_default
+                else f"{prefix}_* credential environment variables "
+                f"(e.g. {prefix}_INTERVALS_API_KEY, {prefix}_INTERVALS_ATHLETE_ID)"
+            )
+            print(f"No {hint} found; nothing to bootstrap.")
+            return 0
+        targets = {name: discovered[name]}
+    else:
+        if not discovered:
+            print("No trainer credential environment variables found; nothing to bootstrap.")
+            return 0
+        targets = discovered
+
+    profiles_dir = base or PROFILES
+    for profile_name, values in targets.items():
+        _bootstrap_profile(profiles_dir, profile_name, values, force=force)
+
     active_path = profiles_dir / ACTIVE_FILE
+    all_profiles = profile_names(profiles_dir)
     if not active_path.exists():
-        active_path.write_text(name + "\n")
-        print(f"Active profile: {name}")
+        if len(all_profiles) == 1:
+            active_path.write_text(all_profiles[0] + "\n")
+            print(f"Active profile: {all_profiles[0]}")
+        elif len(all_profiles) > 1:
+            print(
+                f"Multiple profiles ({', '.join(all_profiles)}) — none activated. "
+                f"Run `pixi run activate <name>`, set {ENV_VAR}, or pass --profile."
+            )
 
     return 0
 
@@ -194,8 +307,23 @@ def main(argv: list[str] | None = None) -> int:
     new.add_argument("--env", type=Path, help="existing env file to move in")
     migrate = sub.add_parser("migrate", help="move the pre-profile layout into a profile")
     migrate.add_argument("name")
-    bootstrap = sub.add_parser("bootstrap", help="seed a profile from environment variables")
-    bootstrap.add_argument("name", nargs="?", default="simon", help="profile name (default: simon)")
+    bootstrap = sub.add_parser(
+        "bootstrap", help="seed profile(s) from unprefixed and <PROFILE>_* environment variables"
+    )
+    bootstrap.add_argument(
+        "name",
+        nargs="?",
+        default=None,
+        help="only bootstrap this profile (default: all profiles found in the environment)",
+    )
+    bootstrap.add_argument(
+        "--default-profile",
+        default=None,
+        help=(
+            "profile name for unprefixed env vars "
+            f"(default: ${DEFAULT_PROFILE_ENV_VAR} or {DEFAULT_BOOTSTRAP_PROFILE})"
+        ),
+    )
     bootstrap.add_argument(
         "--force", action="store_true", help="overwrite existing .env and strava_tokens.json"
     )
@@ -208,7 +336,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "migrate":
         return _migrate(args.name)
     if args.command == "bootstrap":
-        return _bootstrap(args.name, force=args.force)
+        return _bootstrap(args.name, force=args.force, default_profile=args.default_profile)
     return _list()
 
 

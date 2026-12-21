@@ -41,6 +41,36 @@ pixi run profiles               # list them, and whose keys each holds
 single profile it's used automatically; with several and none chosen, commands
 stop rather than guess.
 
+### Seeding profiles from environment variables
+
+If you manage keys via exported environment variables (for example in a shell
+profile or remote agent secrets), `pixi run bootstrap-profiles` writes each
+athlete's `profiles/<name>/.env` (and `strava_tokens.json` when Strava tokens
+are set):
+
+- **Unprefixed keys** (`INTERVALS_API_KEY`, `INTERVALS_ATHLETE_ID`, `STRAVA_*`,
+  `HEVY_API_KEY`) seed the default profile (`simon`, overridable via
+  `TRAINER_DEFAULT_PROFILE` or `--default-profile`).
+- **Prefixed keys** (`<PROFILE>_<KEY>`) seed any additional athlete — for
+  example, coaching a second athlete named `dad`:
+
+```bash
+export DAD_INTERVALS_API_KEY=their_or_coach_key
+export DAD_INTERVALS_ATHLETE_ID=i123456   # optional (defaults to 0) with their own key; required with a coach key
+pixi run bootstrap-profiles               # seeds every profile found in the environment
+pixi run check --all                      # verifies keys and records each athlete's identity
+```
+
+Any supported credential key works with a `<PROFILE>_` prefix
+(`INTERVALS_API_KEY`, `INTERVALS_ATHLETE_ID`, `STRAVA_CLIENT_ID`,
+`STRAVA_CLIENT_SECRET`, `STRAVA_ACCESS_TOKEN`, `STRAVA_REFRESH_TOKEN`,
+`STRAVA_EXPIRES_AT`, `HEVY_API_KEY`). To seed just one athlete, run
+`pixi run profiles bootstrap dad` (this reads only `DAD_*` and never copies
+unprefixed keys into another athlete's profile). When more than one profile
+exists and `profiles/.active` isn't set, bootstrapping leaves no profile active
+so you explicitly choose with `pixi run activate <name>`, `TRAINER_PROFILE`, or
+`--profile`.
+
 ### intervals.icu
 
 Get an API key from [intervals.icu/settings](https://intervals.icu/settings) →
@@ -51,11 +81,15 @@ INTERVALS_API_KEY=your_key_here
 INTERVALS_ATHLETE_ID=0
 ```
 
-`0` means "the current athlete" and is usually right. Verify — this also records who the key belongs to, and writes to the calendar
-are refused until it has:
+`0` means "the key owner" and is right when using the athlete's own key. If
+you're coaching another athlete using your coach API key, set
+`INTERVALS_ATHLETE_ID` to their athlete ID (e.g. `i123456`) so requests and
+identity checks target their account. Verify — this also records who the key
+belongs to, and writes to the calendar are refused until it has:
 
 ```bash
-pixi run check intervals
+pixi run check intervals          # active profile
+pixi run check --all              # every profile under profiles/
 # intervals.icu  OK — Your Name (id i123456)
 ```
 
@@ -87,8 +121,8 @@ pixi run check strava
 ### Pull your data
 
 ```bash
-pixi run sync     # incremental — safe to re-run any time
-pixi run sql      # see what's stored
+pixi run sync        # incremental — safe to re-run any time (or --all for every profile)
+pixi run sql         # see what's stored
 ```
 
 This lands every source in `profiles/<name>/data/warehouse.duckdb`, normalised and joined
@@ -112,7 +146,7 @@ trainer/
   strava_auth.py     one-time OAuth flow, per profile
   config.py          profiles — which athlete, whose keys, where their data lives
   identity.py        refuses writes if a profile's key belongs to someone else
-  profiles.py        list / new / migrate / activate  (pixi run profiles)
+  profiles.py        list / new / migrate / bootstrap / activate  (pixi run profiles)
   http.py            timeouts, retries, rate-limit budget, shared ApiClient base
   tables.py          warehouse schemas, API field mapping, columnar stream loader
   store.py           single-file DuckDB warehouse — read, transactional upsert, views
